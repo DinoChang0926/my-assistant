@@ -4,7 +4,9 @@ import re
 from typing import Any
 
 _MASK = "[已遮蔽]"
+_WITHHELD = "（可能含有憑證，內容沒有保存）"
 _STORE_TOOL = "secret_manager_store"
+_SECRET_WORDS = re.compile(r"密碼|密码|憑證|金鑰|密鑰|password|passwd|secret|token|api.?key", re.IGNORECASE)
 
 
 def redact_secrets(messages: list[dict]) -> list[dict]:
@@ -43,6 +45,16 @@ def redact_secrets(messages: list[dict]) -> list[dict]:
             ]
         redacted.append(copy)
     return redacted
+
+
+def withhold_possible_secrets(messages: list[dict]) -> list[dict]:
+    """
+    For a failed turn, whose password may not have been stored yet, so its value is unknown.
+    The last message is the reason of the failure. It often mentions tokens, so it does not count.
+    """
+    if not _SECRET_WORDS.search(json.dumps(messages[:-1], ensure_ascii=False)):
+        return messages
+    return [{"role": "user", "content": _WITHHELD}, {"role": "assistant", "content": _WITHHELD}]
 
 
 def _find_secrets(messages: list[dict]) -> list[str]:

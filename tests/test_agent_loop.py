@@ -1,6 +1,6 @@
 import pytest
 
-from src.brain.agent_loop import AgentLoop
+from src.brain.agent_loop import AgentLoop, TurnRecord
 from src.core.interfaces import ChatModelError, ToolContext
 from src.core.roles import RoleRegistry
 from src.tools.toolbox import Toolbox
@@ -9,26 +9,26 @@ from tests.fakes import FakeToolSource, ScriptedChatModel, calls, says
 CONTEXT = ToolContext("session", RoleRegistry.SUPERVISOR)
 
 
-async def run(model, *sources, history=(), max_steps=8, executed=None):
+async def run(model, *sources, history=(), max_steps=8, record=None):
     toolbox = await Toolbox(list(sources)).open(CONTEXT)
     loop = AgentLoop(model, context_tokens=4096, max_reply_tokens=512, max_steps=max_steps)
-    return await loop.run("system", list(history), "hello", toolbox, 0.0, [] if executed is None else executed)
+    return await loop.run("system", list(history), "hello", toolbox, 0.0, record or TurnRecord())
 
 
 async def test_plain_answer_is_returned_with_the_complete_turn():
-    result = await run(ScriptedChatModel(says("hi")))
-    assert result.content == "hi"
-    assert result.messages == [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    record = TurnRecord()
+    assert await run(ScriptedChatModel(says("hi")), record=record) == "hi"
+    assert record.messages == [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
 
 
 async def test_tool_result_is_given_back_to_the_model():
     source = FakeToolSource(lookup={"answer": 42})
     model = ScriptedChatModel(calls("lookup", {"key": "x"}), says("it is 42"))
-    executed = []
-    await run(model, source, executed=executed)
+    record = TurnRecord()
+    await run(model, source, record=record)
     assert source.received == [("lookup", {"key": "x"})]
     assert model.requests[1]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": '{"answer": 42}'}
-    assert executed == [{"name": "lookup", "succeeded": True}]
+    assert record.executed == [{"name": "lookup", "succeeded": True}]
 
 
 @pytest.mark.parametrize(
@@ -42,10 +42,10 @@ async def test_tool_result_is_given_back_to_the_model():
 )
 async def test_a_failing_call_is_explained_to_the_model(reply, expected):
     model = ScriptedChatModel(reply, says("sorry"))
-    executed = []
-    await run(model, FakeToolSource(lookup="ok", broken=RuntimeError("boom")), executed=executed)
+    record = TurnRecord()
+    await run(model, FakeToolSource(lookup="ok", broken=RuntimeError("boom")), record=record)
     assert expected in model.requests[1]["messages"][-1]["content"]
-    assert executed[0]["succeeded"] is False
+    assert record.executed[0]["succeeded"] is False
 
 
 async def test_malformed_arguments_are_not_replayed_to_the_server():
@@ -56,10 +56,11 @@ async def test_malformed_arguments_are_not_replayed_to_the_server():
 
 async def test_empty_reply_is_retried_once_and_the_hint_is_not_stored():
     model = ScriptedChatModel(says(""), says("here"))
-    result = await run(model)
-    assert result.content == "here"
+    record = TurnRecord()
+    assert await run(model, record=record) == "here"
     assert len(model.requests) == 2
-    assert [message["role"] for message in result.messages] == ["user", "assistant"]
+    assert [message["role"] for message in record.messages] == ["user", "assistant"]
+    assert [step["outcome"] for step in record.steps] == ["empty", "text"]
 
 
 async def test_two_empty_replies_are_an_error():
@@ -69,21 +70,21 @@ async def test_two_empty_replies_are_an_error():
 
 async def test_empty_reply_after_tools_reports_what_was_done():
     result = await run(ScriptedChatModel(calls("send"), says(""), says("")), FakeToolSource(send="ok"))
-    assert result.content == "已執行：send"
+    assert result == "已執行：send"
 
 
 async def test_a_failed_tool_is_not_reported_as_done_when_the_model_stays_silent():
     model = ScriptedChatModel(calls("send"), calls("save"), says(""), says(""))
     result = await run(model, FakeToolSource(send=RuntimeError("offline"), save="ok"))
-    assert result.content == "已執行：save；執行失敗：send"
+    assert result == "已執行：save；執行失敗：send"
 
 
 async def test_step_limit_forces_an_answer_without_tools():
     model = ScriptedChatModel(calls("lookup"), calls("lookup"), says("partial"))
     result = await run(model, FakeToolSource(lookup="ok"), max_steps=2)
-    assert result.content == "partial"
+    assert result == "partial"
     assert model.requests[-1]["tools"] == []
 
 
 async def test_cut_off_answer_is_marked():
-    assert "已截斷" in (await run(ScriptedChatModel(says("long", finish_reason="length")))).content
+    assert "已截斷" in (await run(ScriptedChatModel(says("long", finish_reason="length"))))
