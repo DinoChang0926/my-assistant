@@ -7,9 +7,10 @@ import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 
-from src.core.interfaces import ToolContext, ToolSourceUnavailable
+from src.core.interfaces import InvalidToolArguments, ToolContext, ToolOutcome, ToolSourceUnavailable
 from src.core.roles import RoleRegistry
 from src.perception import rest_api
+from src.tools.arguments import example_arguments, find_argument_problems
 from src.tools.mcp_source import McpToolError, McpToolSource
 from src.tools.registry import ToolRegistry, find_schema_error
 from src.tools.toolbox import Toolbox
@@ -67,8 +68,66 @@ async def test_buttons_reach_the_callback_and_the_model_cannot_replace_it(regist
     {"text": "?", "options": [str(number) for number in range(9)]},
 ])
 async def test_buttons_that_could_not_be_shown_are_refused(registry, arguments):
-    with pytest.raises(ValueError, match="text|options|選項"):
+    with pytest.raises(InvalidToolArguments, match="text|options|選項"):
         await registry.call("send_telegram_buttons", arguments, CHAT)
+
+
+class TestArguments:
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer"},
+            "mode": {"enum": ["raw", "summary"]},
+            "flag": {"type": "boolean"},
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "list": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["count", "list"],
+    }
+
+    @pytest.mark.parametrize("arguments", [
+        {"count": 1, "list": ["a"], "mode": "raw", "note": None},
+        {"count": 1, "list": [], "unknown": 1},
+        # FastMCP converts these, so refusing them would break calls that work
+        {"count": "1", "list": '["a"]'},
+        {"count": True, "list": [], "flag": 1},
+    ])
+    def test_usable_arguments_are_accepted(self, arguments):
+        assert find_argument_problems(self.SCHEMA, arguments) == []
+
+    @pytest.mark.parametrize("arguments, expected", [
+        ({"list": []}, "缺少 count"),
+        ({"count": 1, "list": [{"a": 1}]}, "list[0]"),
+        ({"count": 1, "list": [], "mode": "hunter2"}, "raw、summary"),
+        ({"count": ["hunter2"], "list": []}, "count"),
+    ])
+    def test_problems_are_named_without_quoting_the_value(self, arguments, expected):
+        [problem] = find_argument_problems(self.SCHEMA, arguments)
+        assert expected in problem and "hunter2" not in problem
+
+    def test_the_example_fits_the_schema(self):
+        example = example_arguments(self.SCHEMA)
+        assert example == {"count": 1, "list": ["文字"]}
+        assert find_argument_problems(self.SCHEMA, example) == []
+
+
+@pytest.mark.parametrize("field", [{"type": "bogus"}, {"$ref": "#/missing"}, {"type": "string", "pattern": "("}])
+async def test_an_unusable_schema_does_not_stop_the_tool(field):
+    source = FakeToolSource(schemas={"tool": {"type": "object", "properties": {"a": field}}}, tool="ok")
+    toolbox = await Toolbox([source]).open(CHAT)
+    assert (await toolbox.call("tool", {"a": "x"})).succeeded
+
+
+async def test_a_field_with_several_types_can_be_explained():
+    schema = {"type": "object", "properties": {"a": {"type": ["null", "integer"]}}, "required": ["a"]}
+    toolbox = await Toolbox([FakeToolSource(schemas={"tool": schema}, tool="ok")]).open(CHAT)
+    assert '{"a": 1}' in (await toolbox.call("tool", {})).text
+
+
+async def test_a_tool_that_refuses_its_arguments_did_nothing_and_can_be_corrected(registry):
+    toolbox = await Toolbox([registry]).open(CHAT)
+    outcome = await toolbox.call("send_telegram_buttons", {"text": "?", "options": ["長" * 33]})
+    assert "32" in outcome.problem and "options" in outcome.text
 
 
 def test_incomplete_schemas_are_found():
@@ -82,7 +141,7 @@ async def test_first_source_wins_a_duplicate_name():
     first, second = FakeToolSource("first", tool="1"), FakeToolSource("second", tool="2")
     toolbox = await Toolbox([first, second]).open(CHAT)
     assert len(toolbox.specs) == 1
-    assert await toolbox.call("tool", {}) == (True, "1")
+    assert await toolbox.call("tool", {}) == ToolOutcome(True, "1")
 
 
 @pytest.mark.parametrize("result, succeeded", [
@@ -94,15 +153,15 @@ async def test_first_source_wins_a_duplicate_name():
 ])
 async def test_an_error_returned_as_a_result_counts_as_a_failure(result, succeeded):
     toolbox = await Toolbox([FakeToolSource(tool=result)]).open(CHAT)
-    assert (await toolbox.call("tool", {}))[0] is succeeded
+    assert (await toolbox.call("tool", {})).succeeded is succeeded
 
 
 async def test_a_password_in_an_error_message_does_not_reach_the_log(caplog):
     error = McpToolError("validation error: input_value={'password': 'hunter2'}")
     toolbox = await Toolbox([FakeToolSource(secret_manager_store=error)]).open(CHAT)
     with caplog.at_level("DEBUG"):
-        succeeded, _ = await toolbox.call("secret_manager_store", {"password": "hunter2"})
-    assert not succeeded
+        outcome = await toolbox.call("secret_manager_store", {"password": "hunter2"})
+    assert not outcome.succeeded
     assert "secret_manager_store" in caplog.text and "hunter2" not in caplog.text
 
 
