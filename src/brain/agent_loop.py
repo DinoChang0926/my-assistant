@@ -1,7 +1,8 @@
 """Model → tools → model, until the model answers in text."""
 import json
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 from src.brain.context_window import fit_messages
 from src.core.interfaces import ChatModel, ChatModelError, ChatReply, ToolCall
@@ -15,10 +16,19 @@ _TRUNCATED_MARK = "\n\n（回覆過長，已截斷）"
 
 
 @dataclass
-class LoopResult:
-    content: str
-    messages: list[dict]
-    """The complete turn, starting with the user message, ready to be stored as history."""
+class TurnRecord:
+    """What happened in a turn. Filled while it runs, so a turn that fails can still be examined."""
+    messages: list[dict] = field(default_factory=list)
+    """Starts with the user message. Ready to be stored as history once the turn is complete."""
+    steps: list[dict] = field(default_factory=list)
+    """Every model and tool call in order, with its outcome but without its content."""
+
+    @property
+    def executed(self) -> list[dict]:
+        return [
+            {"name": step["name"], "succeeded": step["succeeded"]}
+            for step in self.steps if step["kind"] == "tool" and step["succeeded"] is not None
+        ]
 
 
 class AgentLoop:
@@ -34,36 +44,58 @@ class AgentLoop:
         user_text: str,
         toolbox: OpenToolbox,
         temperature: float,
-        executed: list[dict],
-    ) -> LoopResult:
-        """``executed`` collects the tools that ran, so the caller knows them even if the turn fails."""
-        turn: list[dict] = [{"role": "user", "content": user_text}]
+        record: TurnRecord,
+    ) -> str:
+        """Return the answer. ``record`` receives the turn, also when it fails."""
+        turn = record.messages
+        turn.append(_user_message(user_text))
 
         for _ in range(self._max_steps):
-            reply = await self._ask(system_prompt, history, turn, toolbox, temperature)
+            reply = await self._ask(system_prompt, history, record, toolbox, temperature)
             if not reply.tool_calls:
-                return self._finish(reply, turn, executed)
+                return self._finish(reply, record)
             turn.append(_assistant_message(reply))
             for call in reply.tool_calls:
-                succeeded, text = await self._run_tool(call, toolbox)
-                executed.append({"name": call.name, "succeeded": succeeded})
+                step = {"kind": "tool", "name": call.name, "succeeded": None, "seconds": None}
+                record.steps.append(step)
+                started = time.monotonic()
+                step["succeeded"], text = await self._run_tool(call, toolbox)
+                step["seconds"] = _seconds_since(started)
                 turn.append({"role": "tool", "tool_call_id": call.id, "content": text})
 
         logger.warning("[Loop] Step limit (%d) reached", self._max_steps)
         messages = fit_messages(system_prompt, history, [*turn, _user_message(_STEP_LIMIT_NUDGE)], [], self._token_budget)
-        return self._finish(await self._model.complete(messages, [], temperature), turn, executed)
+        return self._finish(await self._complete(messages, [], temperature, record), record)
 
-    async def _ask(self, system_prompt, history, turn, toolbox: OpenToolbox, temperature: float) -> ChatReply:
-        messages = fit_messages(system_prompt, history, turn, toolbox.specs, self._token_budget)
-        reply = await self._model.complete(messages, toolbox.specs, temperature)
+    async def _ask(
+        self, system_prompt, history, record: TurnRecord, toolbox: OpenToolbox, temperature: float
+    ) -> ChatReply:
+        messages = fit_messages(system_prompt, history, record.messages, toolbox.specs, self._token_budget)
+        reply = await self._complete(messages, toolbox.specs, temperature, record)
         if reply.content or reply.tool_calls:
             return reply
         # Small models sometimes stop with nothing at all and no error. Ask once more.
         logger.warning("[Loop] Empty reply from the model, asking once more")
         nudged = fit_messages(
-            system_prompt, history, [*turn, _user_message(_EMPTY_REPLY_NUDGE)], toolbox.specs, self._token_budget
+            system_prompt, history, [*record.messages, _user_message(_EMPTY_REPLY_NUDGE)], toolbox.specs, self._token_budget
         )
-        return await self._model.complete(nudged, toolbox.specs, temperature)
+        return await self._complete(nudged, toolbox.specs, temperature, record)
+
+    async def _complete(self, messages, specs, temperature: float, record: TurnRecord) -> ChatReply:
+        step = {"kind": "model", "outcome": "failed", "seconds": None}
+        record.steps.append(step)
+        started = time.monotonic()
+        try:
+            reply = await self._model.complete(messages, specs, temperature)
+        finally:
+            step["seconds"] = _seconds_since(started)
+        step.update(
+            outcome="tools" if reply.tool_calls else "text" if reply.content else "empty",
+            finish_reason=reply.finish_reason,
+            prompt_tokens=reply.prompt_tokens,
+            completion_tokens=reply.completion_tokens,
+        )
+        return reply
 
     @staticmethod
     async def _run_tool(call: ToolCall, toolbox: OpenToolbox) -> tuple[bool, str]:
@@ -76,15 +108,16 @@ class AgentLoop:
         return await toolbox.call(call.name, arguments)
 
     @staticmethod
-    def _finish(reply: ChatReply, turn: list[dict], executed: list[dict]) -> LoopResult:
+    def _finish(reply: ChatReply, record: TurnRecord) -> str:
         content = reply.content
         if not content:
-            if not executed:
+            if not record.executed:
                 raise ChatModelError("模型連續回傳空白內容")
-            content = describe_executed(executed)
+            content = describe_executed(record.executed)
         if reply.finish_reason == "length":
             content += _TRUNCATED_MARK
-        return LoopResult(content, [*turn, {"role": "assistant", "content": content}])
+        record.messages.append({"role": "assistant", "content": content})
+        return content
 
 
 def describe_executed(executed: list[dict]) -> str:
@@ -95,6 +128,10 @@ def describe_executed(executed: list[dict]) -> str:
         if names:
             parts.append(f"{label}：{'、'.join(names)}")
     return "；".join(parts)
+
+
+def _seconds_since(started: float) -> float:
+    return round(time.monotonic() - started, 2)
 
 
 def _user_message(text: str) -> dict:

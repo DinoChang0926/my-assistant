@@ -46,6 +46,8 @@ class ChatReply:
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
 
 
 class ChatModelError(Exception):

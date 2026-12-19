@@ -60,16 +60,17 @@ async def lifespan(app: FastAPI):
     await registry.refresh()
     toolbox = Toolbox([registry, McpToolSource(f"{MCP_BASE_URL}/sse")])
 
+    conversations = ConversationStore(storage_path / "conversations")
     orchestrator = TaskOrchestrator(
         loop=AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
         toolbox=toolbox,
-        conversations=ConversationStore(storage_path / "conversations"),
+        conversations=conversations,
         memory=LongTermMemory(storage_path),
         max_turns=settings.SESSION_MAX_TURNS,
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
-    rest_api.set_dependencies(gateway, registry, toolbox)
+    rest_api.set_dependencies(gateway, registry, toolbox, conversations)
 
     mcp_server = McpServerProcess(MCP_BASE_URL, settings.SESSION_STORAGE_PATH)
     telegram_bot = None
