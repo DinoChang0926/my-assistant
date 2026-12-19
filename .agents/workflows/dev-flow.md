@@ -73,6 +73,7 @@ python -m src.main
   - **新增服務或進程** → 確認是否需要調整 `CMD`、新增 `EXPOSE` port 或修改 `docker-compose.yml` 的 `services`
   - **搬遷模組路徑** → 確認容器內的 `PYTHONPATH` 和 `WORKDIR` 是否仍然正確
 - **建置**：本機測試成功後，執行 `wsl docker compose build`。
+- **隔離環境**：修改 `sandbox/`、`src/evolution/sandbox.py` 或 `sandbox` 服務的設定後，執行 `wsl docker compose -f tests/sandbox/docker-compose.yml run --build --rm tests`，結束後以 `down -v` 回收。
 - **啟動**：執行 `wsl docker compose up -d`。
 - **驗證**：確保 Dockerfile 的權限設定、相依套件與 Volume 掛載在容器內運作正常。
 - **驗證後關閉（必做）**：若本次僅為測試驗證，完成後必須執行 `wsl docker compose down` 回收容器與網路，避免殘留實例造成 Telegram polling 衝突或資源佔用。
