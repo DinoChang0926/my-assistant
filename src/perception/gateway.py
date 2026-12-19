@@ -17,7 +17,7 @@ class UnifiedGateway:
     async def process(self, event: AgentEvent, status_callback: Optional[Callable[[str], Awaitable[None]]] = None) -> AgentResponse:
         """
         Normalize and route the event to the Brain layer.
-        Serializes requests per session to prevent concurrent SDK calls.
+        Serializes requests per session so that turns never interleave in the stored history.
         """
         logger.info(f"Processing event {event.event_id} from {event.source}")
 

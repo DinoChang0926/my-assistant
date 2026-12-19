@@ -1,17 +1,21 @@
-import os
 import pytest
-from src.utils.secret_manager import SecretManagerFacade, EnvSecretStore, EncryptedFileSecretStore
+from cryptography.fernet import Fernet
+
+from src.utils.secret_manager import EncryptedFileSecretStore, EnvSecretStore, SecretManagerFacade, SecretStoreError
+
 
 @pytest.fixture
-def secret_manager():
-    # 建立一個新的 Facade 用於測試
-    sm = SecretManagerFacade()
-    return sm
+def store(tmp_path, monkeypatch):
+    """A file store in an empty folder, with no master key anywhere."""
+    monkeypatch.setenv("STORAGE_PATH", str(tmp_path))
+    monkeypatch.delenv("SECRET_MASTER_KEY", raising=False)
+    return EncryptedFileSecretStore(env_path=tmp_path / ".env")
+
 
 def test_env_secret_store(monkeypatch):
     """測試環境變數是否擁有最高讀取優先權"""
     # 模擬環境變數
-    monkeypatch.setenv("TESTSERVICE_ALICE_EXAMPLE_COM", "my_env_password")
+    monkeypatch.setenv("CREDENTIAL_TESTSERVICE_ALICE_EXAMPLE_COM", "my_env_password")
     
     store = EnvSecretStore()
     # 測試正常格式
@@ -19,60 +23,52 @@ def test_env_secret_store(monkeypatch):
     # 確保 set_secret 對 Env 無效
     assert store.set_secret("TESTSERVICE", "bob", "new_pw") == False
 
-def test_encrypted_file_fallback(tmp_path, monkeypatch):
-    """測試加密檔案的寫入與讀取"""
-    test_file = str(tmp_path / ".secrets.enc")
-    
-    # 強制塞入一把 master key 避免自動寫入當前目錄的 .env
-    # 必須是一組 32 bit URL-safe Base64，這裡我們用 `Fernet.generate_key().decode()` 產生的範例
-    monkeypatch.setenv("SECRET_MASTER_KEY", "b4A8c-i0kS0HnI2q9bJ8Z6YyXwVuT7s_RpNfM5lQ3eA=") 
-    
-    store = EncryptedFileSecretStore(file_path=test_file)
-    assert store._available == True, "Cryptography module should be available"
-    
-    # 寫入
-    success = store.set_secret("TEST_GITHUB", "bot", "gh_token_123")
-    assert success == True
-    
-    # 讀取
-    assert store.get_secret("TEST_GITHUB", "bot") == "gh_token_123"
-    
-    # 讀取不存在的
-    assert store.get_secret("TEST_GITHUB", "not_exist") == None
-    
-    # 刪除
-    assert store.delete_secret("TEST_GITHUB", "bot") == True
-    assert store.get_secret("TEST_GITHUB", "bot") == None
+def test_other_environment_variables_are_not_credentials(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setenv("SECRET_MASTER_KEY", "key")
+    assert EnvSecretStore().get_secret("TELEGRAM", "BOT_TOKEN") is None
+    assert EnvSecretStore().get_secret("SECRET_MASTER", "KEY") is None
 
-def test_secret_manager_facade(monkeypatch, tmp_path):
-    """測試 Facade 整合是否會正確 Fallback"""
-    # 覆寫 EncryptedFile 的路徑
-    test_file = str(tmp_path / ".secrets_facade.enc")
-    monkeypatch.setenv("SECRET_MASTER_KEY", "uL4C0wS8mK9xN3jY6vF1_zP5bA2eRqH7tXyM0gWvJ3I=")
-    
-    sm = SecretManagerFacade()
-    # 手動替換掉底下的 FileStore 路徑以避免污染
-    for store in sm.stores:
-        if isinstance(store, EncryptedFileSecretStore):
-            store.file_path = test_file
-            # 觸發重新檢查
-            store._init_master_key()
-            if not os.path.exists(store.file_path):
-                store._save_data({})
-    
-    # 寫入 (可能會寫入 Keyring 或 File)
-    sm.set("MOCK_SERVICE", "test_user", "super_secret")
-    
-    # 讀取 (從 Facade)
-    assert sm.get("MOCK_SERVICE", "test_user") == "super_secret"
 
-    # 如果 Env 存在更好的，應該要讀取 Env (最高優先)
-    monkeypatch.setenv("MOCK_SERVICE_TEST_USER", "env_override_secret")
-    assert sm.get("MOCK_SERVICE", "test_user") == "env_override_secret"
+def test_encrypted_file_round_trip(store, tmp_path):
+    assert store.set_secret("GITHUB", "bot", "gh_token_123")
+    assert b"gh_token_123" not in (tmp_path / ".secrets.enc").read_bytes()
+    assert store.get_secret("GITHUB", "bot") == "gh_token_123"
+    assert store.get_secret("GITHUB", "not_exist") is None
+    assert store.delete_secret("GITHUB", "bot")
+    assert not store.delete_secret("GITHUB", "bot")
+    assert store.get_secret("GITHUB", "bot") is None
 
-    # 刪除
-    sm.delete("MOCK_SERVICE", "test_user")
-    
-    # 刪除後不該存在 (先把 env 解除以測試底層)
-    monkeypatch.delenv("MOCK_SERVICE_TEST_USER", raising=False)
-    assert sm.get("MOCK_SERVICE", "test_user") == None
+
+def test_the_generated_master_key_is_found_again_after_a_restart(store, tmp_path):
+    store.set_secret("GITHUB", "bot", "token")
+    assert EncryptedFileSecretStore(env_path=tmp_path / ".env").get_secret("GITHUB", "bot") == "token"
+    assert (tmp_path / ".env").read_text(encoding="utf-8").count("SECRET_MASTER_KEY=") == 1
+
+
+@pytest.mark.parametrize("other_key", [Fernet.generate_key().decode(), "not a key", ""])
+def test_credentials_are_kept_when_the_master_key_changed(store, tmp_path, monkeypatch, other_key):
+    store.set_secret("GITHUB", "bot", "token")
+    before = (tmp_path / ".secrets.enc").read_bytes()
+    (tmp_path / ".env").unlink()
+    monkeypatch.setenv("SECRET_MASTER_KEY", other_key)
+    with pytest.raises(SecretStoreError):
+        store.set_secret("OTHER", "bot", "new")
+    assert (tmp_path / ".secrets.enc").read_bytes() == before
+
+
+def test_creating_a_store_writes_nothing(store, tmp_path):
+    assert store.get_secret("GITHUB", "bot") is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_environment_variables_win_over_stored_credentials(store, monkeypatch):
+    manager = SecretManagerFacade()
+    manager.stores = [EnvSecretStore(), store]
+    assert manager.set("MOCK_SERVICE", "test_user", "stored")
+    assert manager.get("MOCK_SERVICE", "test_user") == "stored"
+    monkeypatch.setenv("CREDENTIAL_MOCK_SERVICE_TEST_USER", "from_env")
+    assert manager.get("MOCK_SERVICE", "test_user") == "from_env"
+    monkeypatch.delenv("CREDENTIAL_MOCK_SERVICE_TEST_USER")
+    assert manager.delete("MOCK_SERVICE", "test_user")
+    assert manager.get("MOCK_SERVICE", "test_user") is None

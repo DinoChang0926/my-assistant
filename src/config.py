@@ -1,41 +1,56 @@
-import os
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
 
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
 class Settings(BaseSettings):
-    # GitHub Copilot SDK
-    COPILOT_GITHUB_TOKEN: str
-    COPILOT_MODEL: str = "claude-sonnet-4.5"
-    COPILOT_EVOLUTION_MODEL: str = "claude-sonnet-4.5" # Model specifically for self-evolution tasks
-    COPILOT_MAX_TOKENS: int = 4096
-    GITHUB_REPO_NAME: Optional[str] = None # e.g. "owner/repo"
+    # Language model: any server with an OpenAI-compatible /chat/completions endpoint
+    LLM_BASE_URL: str = "http://127.0.0.1:11434/v1"
+    LLM_MODEL: str = "my-assistant-qwen3"
+    LLM_API_KEY: Optional[str] = None
+    # Must not exceed what the server really provides: Ollama drops old messages without an error.
+    LLM_CONTEXT_TOKENS: int = 8192
+    LLM_MAX_REPLY_TOKENS: int = 1024
+    # "none" turns off Qwen3's thinking. Leave empty for servers that reject the field.
+    LLM_REASONING_EFFORT: str = "none"
+    # Upper bound for one user message, including every tool call it triggers
+    TURN_TIMEOUT_SECONDS: float = 180.0
 
     # Telegram Bot
     TELEGRAM_BOT_TOKEN: Optional[str] = None
+    # Comma-separated user ids. Everybody else is refused, also when this is empty.
+    TELEGRAM_ALLOWED_USER_IDS: str = ""
 
     # Server Configuration
-    API_HOST: str = "0.0.0.0"
+    API_HOST: str = "127.0.0.1"
     API_PORT: int = 8000
+    # Comma-separated host names under which the API may be called
+    API_ALLOWED_HOSTS: str = "127.0.0.1,localhost"
 
     # Logging
     LOG_LEVEL: str = "INFO"
 
-    # Session Management
+    # Conversations
     SESSION_MAX_TURNS: int = 10
-    SESSION_TIMEOUT_MINUTES: int = 30
     SESSION_STORAGE_PATH: str = "storage"
-
-    # SMTP Configuration
-    SMTP_HOST: Optional[str] = None
-    SMTP_PORT: int = 587
-    SMTP_USER: Optional[str] = None
-    SMTP_PASS: Optional[str] = None
-    SMTP_FROM: Optional[str] = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        extra="ignore"
+        extra="ignore",
     )
+
+    @property
+    def telegram_allowed_users(self) -> frozenset[int]:
+        return frozenset(int(user_id) for user_id in _split(self.TELEGRAM_ALLOWED_USER_IDS))
+
+    @property
+    def api_allowed_hosts(self) -> list[str]:
+        return _split(self.API_ALLOWED_HOSTS)
+
+
+def _split(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
 
 settings = Settings()
