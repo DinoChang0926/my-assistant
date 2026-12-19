@@ -8,7 +8,7 @@ load_dotenv()
 
 async def check_token():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    print(f"Checking Token: {token[:10]}... (Total len: {len(token) if token else 0})")
+    print(f"Checking Token (length: {len(token) if token else 0})")
     
     if not token:
         print("ERROR: TELEGRAM_BOT_TOKEN not found in environment.")

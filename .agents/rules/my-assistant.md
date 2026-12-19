@@ -5,7 +5,7 @@ trigger: always_on
 # 專案開發規範
 
 - **工作流強制執行協定 (Workflow-First Protocol)**：任何涉及 `src/` 變更的任務，**必須**優先讀取對應的工作流檔案（如 `.agents/workflows/dev-flow.md`），並透過 todo list 追蹤其步驟的完成狀態。禁止跳過任何標註為「必做」的步驟（如同步更新文件）。
-- **同步更新文件**：依照 `.agents/workflows/dev-flow.md` 第 4 步規範執行。功能驗證後，必須在**同一次對話 (session)** 內同步更新 `README.md`，不可留待後續對話補充。
+- **同步更新文件**：依照 `.agents/workflows/dev-flow.md` 的「文件同步更新」執行。功能驗證後，必須在**同一次對話 (session)** 內同步更新 `README.md`，不可留待後續對話補充。
 - **任務交付合規表 (Compliance Table)**：在向使用者交付最終成果前，必須在對話中列出合規表，逐一確認工作流中所有必要步驟（語法檢查、本機測試、文件同步）是否已完成。未達標前禁止宣告任務結束。
 - **雙軌驗證流程**：
     1. 優先在虛擬環境 (`venv`) 進行本機功能開發與測試。
@@ -14,22 +14,27 @@ trigger: always_on
 
 # 架構與穩定性守則
 
-- **Session 歷史潔淨度**：嚴禁在 `orchestrator.py` 的 User Message 中注入重複的背景資訊（如長短期記憶、System Context）。所有靜態或背景資訊必須注入到 `system_prompt` 中，以防止 Session History 隨對話次數膨脹導致 `400 invalid_request_body`。
-- **工具 Schema 完整性**：建立新技能時，必須確保 `parameters` 符合標準 JSON Schema 規範。特別是 `type: array` 必須包含 `items`，`type: object` 必須包含 `properties`，否則 Copilot API 會報錯。
-- **異步與執行緒安全**：
-    - 所有涉及 Copilot SDK 的通訊必須在「主事件迴圈」(Main Event Loop) 中執行。
-    - Telegram Bot 等外部感知層應使用異步啟動，嚴禁開啟獨立執行緒與 SDK 搶奪 stdin/stdout 管道，以避免 `OSError: [Errno 22] Invalid argument`。
-- **衍生狀態一致性守則**：當 `orchestrator.py` 的任何程式碼路徑中更新了 `sdk_tools`（例如 Session 升級、重試），**必須**同步重新計算所有由其衍生的狀態，特別是 `route_config.system_prompt` 中的 **Tool Catalog**。禁止在未更新衍生狀態的情況下重建 Session，以防止 AI 產生重複激活的循環。
+- **對話歷史潔淨度**：背景資訊（記憶、時間、工具狀態）一律放進每輪重組的 system prompt，不得寫進使用者訊息。只有完整結束的回合才寫入對話紀錄。
+- **工具 Schema 完整性**：`parameters` 必須符合 JSON Schema。`type: array` 必須包含 `items`，`type: object` 必須包含 `properties`，否則模型服務可能拒絕整個請求。
+- **工具欄位說明**：工具的每個欄位都必須有給模型看的說明，選項固定時列出選項，格式固定時附範例。`tests/test_mcp_tools.py` 會檢查每個欄位是否有說明。
+- **工具失敗要看得出來**：工具做不到要求的事時拋出例外，或回傳 `{"status": "error", "message": ...}`。其他回傳值都會被當成成功。
+- **模型後端可抽換**：大腦層只依賴 `src/core/interfaces.py` 的 `ChatModel`，不得直接呼叫特定廠商的 SDK。新增後端時實作該介面，並在 `src/main.py` 組裝。
+- **上下文長度由程式控制**：送出前必須經過 `fit_messages`。Ollama 在超過上下文長度時會直接丟棄舊訊息且不回報錯誤，不可依賴伺服器處理。
+- **單一事件迴圈**：Telegram 等感知層以非同步方式在主事件迴圈執行，不得另開執行緒；會阻塞的檔案操作使用 `asyncio.to_thread`。
+- **工具清單每輪重組**：工具清單在每一輪開始時由 `Toolbox` 重新讀取，不得跨輪快取，新工具才能在既有對話中直接使用。
 - **判斷修復優先原則（Anti-Hardcode）**：當發現 Agent 出現判斷失準（如誤判工具不可用、誤判降級狀態），**優先修復判斷機制本身**（例如補充 system prompt 規則、加入當輪可驗證證據檢查、增加自我校正重試），不得以硬編碼流程分支直接繞過模型判斷作為長期解法。僅在緊急止血且可回退的情境下，才可暫時採用硬編碼，並需在同次任務內補上正式修復方案與文件說明。
-- **SUPERVISOR Session 不可侵犯原則**：`telegram_1234567890_supervisor` 等主流程 Session 在任何架構升級或優化改動中**必須保持持久性**。Copilot SDK 的 Session 在工具集設定後即鎖定，無法動態修改。任何需要擴充工具的情境，**唯一合法路徑**是透過 `delegate_to_mechanic` 委派給 Sub-agent，絕不允許在 SUPERVISOR 自身重建 Session 以換取工具。違反此原則會導致使用者對話記憶永久消失。
-- **事件監聽回收**：確保所有 SDK 事件監聯 (session.on) 都在對話結束後正確呼叫 `unsubscribe()`。
+- **對話紀錄持久性**：`storage/conversations/` 是使用者資料。升級或重構不得刪除或覆寫既有紀錄；格式變更時必須能讀取舊格式。
+- **憑證不落地**：經過 `secret_manager_*` 的值在送出回覆、寫入對話紀錄與事件紀錄前必須遮蔽。使用者訊息、工具參數與工具的錯誤訊息都不得寫入 log，因為其中可能包含密碼。
+- **程式知道的值不問模型**：對話編號這類值由程式帶入。MCP 工具把參數命名為 `chat_id`，`McpToolSource` 就會填入目前對話並對模型隱藏。
+- **憑證不交給模型**：工具不得把已儲存的憑證回傳給模型。需要憑證的工具在自己的程式中以 `SecretManager.get` 取得。
+- **外部輸入**：讀取外部檔案不得使用 pickle。由模型決定網址的連線只能連到公開位址，轉址也要逐次檢查。
+- **共用檔案的讀寫**：`storage/` 的 JSON 檔由多個行程共用，一律透過 `src/utils/json_store.py` 修改。讀不懂的檔案必須報錯並保持原狀，不得以空白內容覆寫。
 - **Import 集中管理**：所有 `import` 語句必須置於檔案頂部的 import 區塊。禁止在函式體、closure 或 except 區塊內散落 `import`（唯一例外：為避免循環依賴而刻意延遲的 import，須加上 `# deferred import` 註解說明原因）。
 - **禁止破壞性檔案操作**：程式碼中嚴禁對使用者原始碼或工具檔案執行 `rename`、`unlink`、`remove` 等不可逆操作。載入失敗的模組應記錄至記憶體黑名單（如 `_broken_modules`），不得自動改名或刪除原始檔案。
 
 # 依賴管理守則
 
-- **單一事實來源 (Single Source of Truth)**：`pyproject.toml` 為專案依賴的唯一定義來源。`requirements.txt` 應由 `pip-compile` 或等效工具自動生成，禁止手動編輯版本。兩者的套件清單必須保持一致。
-- **白名單自動同步**：`code_validator.py` 中的 `ALLOWED_MODULES` 應從 `requirements.txt` 動態解析，不得硬編碼第三方套件名稱。新增依賴時只需更新 `pyproject.toml` 並重新生成 lock file。
+- **單一事實來源 (Single Source of Truth)**：主程式依賴定義在 `pyproject.toml`，MCP 工具依賴定義在 `my-tools/pyproject.toml`。`requirements.txt` 由兩者一起鎖定產生（指令見該檔開頭），禁止手動編輯。
 
 # 目錄與檔案收納守則
 
@@ -45,8 +50,8 @@ trigger: always_on
     2. `scripts/diagnose_output.txt`：診斷腳本彙整輸出。
     3. `storage/event_log.json`：事件摘要與近期流程狀態（非完整 traceback）。
 - **除錯時必附資訊**：回報問題或提交修復前，必須附上「時間戳、模組名稱、錯誤堆疊/訊息、重現步驟、影響範圍」。
-- **高優先級錯誤處理**：若發生 `BrokenPipeError`、`OSError: [Errno 22]`、`400 invalid_request_body`，必須先檢查 `storage/debug.log` 是否出現對應關鍵字，再決定是否重建 Session 或調整工具 Schema。
+- **高優先級錯誤處理**：模型沒有成功回覆時，先在 `storage/debug.log` 搜尋 `[Orchestrator]` 與 `[Model]`，確認是連線、上下文長度還是回應格式的問題，再決定修改方向。
 - **禁止以 event log 取代 runtime log**：`event_log.json` 僅供流程回溯，不得作為程式異常的唯一判斷依據。
 - **log_reader 查詢策略**：查詢 log 時必須優先 `mode=summary`，並搭配 `keyword` + `tail_lines` 縮小範圍；除非使用者明確要求展開，否則不得直接使用大段 `raw` 輸出。
-- **log_reader 輸出上限**：單次 `log_reader` 回傳內容建議上限為 2000 字元，嚴禁一次貼出整份 log 內容，避免 session 過長導致 `400 invalid_request_body`。
+- **log_reader 輸出上限**：單次 `log_reader` 回傳內容建議上限為 2000 字元，嚴禁一次貼出整份 log 內容，避免佔滿模型的上下文。
 - **禁止使用 print() 作為日誌輸出**：所有 `src/` 下的模組必須使用 `logging` 模組（`logger = logging.getLogger("<module_name>")`) 記錄訊息，嚴禁使用 `print()` 輸出執行狀態、啟動訊息或錯誤資訊。`print()` 的輸出不會寫入 `storage/debug.log`，導致生產環境與測試階段無法追蹤問題。新增功能時，所有關鍵操作（啟動、連接、降級、恢復、錯誤）都必須透過 `logger.info/warning/error` 寫入 log。

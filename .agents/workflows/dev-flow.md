@@ -27,10 +27,10 @@ if not ok: sys.exit(1)
 "
 ```
 
-- **工具 Schema 驗證**：若新增了動態工具，確認 `parameters` 符合 JSON Schema 規範：
+- **工具 Schema 驗證**：若新增或修改工具，確認 `parameters` 符合 JSON Schema 規範：
   - `type: array` 必須包含 `items`
   - `type: object` 必須包含 `properties`
-  - 系統啟動時 ToolRegistry 會自動攔截不合法的工具並印出警告
+  - 系統啟動時 ToolRegistry 會略過 `src/tools/static/` 內不合法的工具並寫入 log；`my-tools/` 的工具不經過這項檢查
 
 ### 2. 測試執行 (Test Execution)
 - **單元測試**：語法驗證通過後，必須執行 `pytest` 確認既有測試不被破壞。
@@ -59,16 +59,16 @@ python -m src.main
   1. `storage/debug.log`（主程式 runtime log）
   2. `scripts/diagnose_output.txt`（診斷腳本輸出）
   3. `storage/event_log.json`（事件摘要，非完整 traceback）
-- **高優先錯誤排查**：若遇到 `BrokenPipeError`、`OSError: [Errno 22]`、`400 invalid_request_body`，先比對 `storage/debug.log` 關鍵字，再決定是否進行 Session 重建或 Schema 修正。
+- **高優先錯誤排查**：模型沒有成功回覆時，在 `storage/debug.log` 搜尋 `[Orchestrator]` 與 `[Model]`。
 - **log_reader 驗證（若本次有改工具層）**：
   1. 驗證 `source=debug/diagnose/event` 均可回傳結果（或合理 not_found）。
   2. 驗證 `mode=summary` 為預設查詢模式。
-  3. 驗證單次回傳不超過 2000 字元，避免 session 膨脹。
+  3. 驗證預設的單次回傳不超過 2000 字元，避免 session 膨脹。
 
 ### 4. Docker 環境驗證 (Container Validation)
 - **架構異動檢查**：若本次變更涉及以下類型的架構調整，**必須同步檢查並更新 Docker 相關配置**：
   - **新增目錄或 package** → 確認 `Dockerfile` 的 `COPY` 指令是否需要新增對應路徑
-  - **新增依賴** → 確認 `Dockerfile` 的 `pip install` 是否需要安裝新 package（例如 `pip install ./my-tools`）
+  - **新增依賴** → 確認 `Dockerfile` 的 `pip install` 是否需要安裝新 package；`requirements.txt` 必須重新產生
   - **新增需持久化的資料目錄** → 確認 `docker-compose.yml` 的 `volumes` 是否需要新增掛載
   - **新增服務或進程** → 確認是否需要調整 `CMD`、新增 `EXPOSE` port 或修改 `docker-compose.yml` 的 `services`
   - **搬遷模組路徑** → 確認容器內的 `PYTHONPATH` 和 `WORKDIR` 是否仍然正確
@@ -80,6 +80,6 @@ python -m src.main
 ### 5. 文件同步更新 (Documentation) ← 必做，勿跳過
 - **同一次對話內更新**：功能開發完成並驗證後，必須在**同一次對話 (session)** 內完成 `README.md` 的更新，不可等到下次對話再補。
 - **更新範圍**：
-  - 若新增工具 → 更新 `## 🧰 內建原子工具` 表格
-  - 若修改架構 → 更新 `## 🧠 記憶系統架構` 或 `## 📁 目錄結構`
-  - 若修復常見問題 → 更新 `### 4. 常見問題 (Troubleshooting)`
+  - 若新增工具 → 更新 `## 工具` 表格
+  - 若修改架構 → 更新 `## 架構`、`### 目錄結構` 或 `## 記憶`
+  - 若修復常見問題 → 更新 `## 疑難排解`

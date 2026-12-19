@@ -2,7 +2,9 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Annotated, Dict, Tuple
+
+from pydantic import Field
 
 
 DEFAULT_MAX_CHARS = 2000
@@ -77,12 +79,12 @@ def _build_event_summary(path: Path, tail_lines: int) -> Tuple[str, int]:
 
 
 async def log_reader(
-    source: str = "debug",
-    mode: str = "summary",
-    keyword: str = "",
-    tail_lines: int = DEFAULT_TAIL_LINES,
-    context_lines: int = DEFAULT_CONTEXT_LINES,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    source: Annotated[str, Field(description="debug 執行紀錄、diagnose 診斷輸出、event 近期事件")] = "debug",
+    mode: Annotated[str, Field(description="summary 摘要、raw 原文")] = "summary",
+    keyword: Annotated[str, Field(description="只看包含這個字的紀錄，例如 ERROR")] = "",
+    tail_lines: Annotated[int, Field(description="從最後幾行開始找")] = DEFAULT_TAIL_LINES,
+    context_lines: Annotated[int, Field(description="符合的紀錄前後各帶幾行")] = DEFAULT_CONTEXT_LINES,
+    max_chars: Annotated[int, Field(description="回傳的字數上限")] = DEFAULT_MAX_CHARS,
 ) -> dict:
     """
     安全讀取除錯 log。支援來源：debug, diagnose, event。
