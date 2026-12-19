@@ -6,7 +6,7 @@ import html
 import traceback
 from pathlib import Path
 from typing import Optional
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
     MessageHandler, TypeHandler, filters,
@@ -19,6 +19,17 @@ from src.utils.json_store import locked, replace_file
 logger = logging.getLogger(__name__)
 
 _CREDENTIALS_SIZE_LIMIT = 100_000
+
+
+def _pressed_label(query: CallbackQuery) -> Optional[str]:
+    """The text on the pressed button, or None: Telegram omits the keyboard of very old messages."""
+    markup = getattr(query.message, "reply_markup", None)
+    for row in markup.inline_keyboard if markup else ():
+        for button in row:
+            if button.callback_data == query.data:
+                return button.text
+    return None
+
 
 class TelegramBot:
     """
@@ -102,15 +113,18 @@ class TelegramBot:
             logger.warning(f"Failed to answer callback query (could be a timeout): {e}")
 
         chat_id = update.effective_chat.id
-        callback_data = query.data
+        choice = _pressed_label(query)
         session_id = f"telegram_{chat_id}"
         
         logger.info("Received callback query from %s", chat_id)
+        if choice is None:
+            await context.bot.send_message(chat_id=chat_id, text="這個選單已經失效，請直接輸入你的選擇。")
+            return
         
         # Show which button was pressed by editing the original message
         original_text = query.message.text or ""
         safe_original = html.escape(original_text)
-        safe_callback = html.escape(callback_data)
+        safe_callback = html.escape(choice)
         
         try:
             await query.edit_message_text(
@@ -121,15 +135,11 @@ class TelegramBot:
         except Exception as e:
             logger.warning(f"Failed to edit message text: {e}")
         
-        # 避免 Callback data 過長導致 LLM 解析失敗或 400
-        safe_pass_data = callback_data[:200] + "..." if len(callback_data) > 200 else callback_data
-        
-        # Send the selected option to the AI agent as if user typed it, but with explicit system hint
         event = AgentEvent(
             event_id=str(uuid.uuid4()),
             source=InputSource.TELEGRAM,
             session_id=session_id,
-            content=f"[System Reminder: User clicked an inline button with payload/value: '{safe_pass_data}'. Please process this selection and respond to the user immediately.]"
+            content=f"我選擇「{choice}」",
         )
         
         async def send_status(msg: str):
@@ -143,7 +153,7 @@ class TelegramBot:
             response = await self.gateway.process(event, status_callback=send_status)
             reply_content = response.content if response.content and response.content.strip() else None
             if reply_content:
-                await self._send_message_or_buttons(context, chat_id, reply_content)
+                await context.bot.send_message(chat_id=chat_id, text=reply_content)
             elif not response.tool_calls:
                 await context.bot.send_message(
                     chat_id=chat_id,
@@ -158,30 +168,19 @@ class TelegramBot:
 
     async def _send_message_or_buttons(self, context, chat_id: int, msg: str):
         """智慧傳送：偵測是否為按鈕 payload，若是則傳送 Inline Keyboard；否則傳送普通訊息。"""
-        # 偵測特殊按鈕 payload - AI 的回覆有時會夾帶額外空白或換行
         msg_strip = msg.strip()
         if msg_strip.startswith('{') and '"__type": "inline_keyboard"' in msg_strip:
-            try:
-                payload = json.loads(msg_strip)
-                keyboard = []
-                for row in payload.get("keyboard", []):
-                    btn_row = []
-                    for b in row:
-                        raw_cb = b.get("callback_data", b["text"])
-                        # Telegram API 嚴格限制 callback_data 最長 64 bytes，這裡做安全截斷
-                        safe_cb = raw_cb.encode('utf-8')[:64].decode('utf-8', 'ignore') if isinstance(raw_cb, str) else str(raw_cb)[:64]
-                        btn_row.append(InlineKeyboardButton(text=str(b.get("text", "Button"))[:32], callback_data=safe_cb))
-                    keyboard.append(btn_row)
-                reply_markup = InlineKeyboardMarkup(keyboard)
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=payload.get("text", "請選擇："),
-                    reply_markup=reply_markup
-                )
-                return
-            except Exception as e:
-                logger.warning(f"Failed to parse button payload, falling back to text: {e}")
-        
+            payload = json.loads(msg_strip)
+            # Labels can exceed Telegram's 64 byte limit for callback data, so each button carries its number
+            keyboard = [
+                [InlineKeyboardButton(text=label, callback_data=str(number))]
+                for number, label in enumerate(payload["options"])
+            ]
+            await context.bot.send_message(
+                chat_id=chat_id, text=payload["text"], reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            return
+
         # 普通文字訊息
         if msg and msg.strip():
             await context.bot.send_message(chat_id=chat_id, text=msg)
@@ -208,7 +207,7 @@ class TelegramBot:
                 session_id=f"telegram_{chat_id}",
                 content="系統通知：使用者上傳了 Google 憑證檔，已經存好。請繼續剛才的任務。",
             ), status_callback=lambda message: self._send_message_or_buttons(context, chat_id, message))
-            await self._send_message_or_buttons(context, chat_id, response.content.strip() or "憑證檔已存好。")
+            await context.bot.send_message(chat_id=chat_id, text=response.content.strip() or "憑證檔已存好。")
         except Exception as error:
             logger.error("Error handling document: %s", type(error).__name__)
             await update.message.reply_text(f"處理檔案時發生錯誤（{type(error).__name__}），請再試一次。")
@@ -252,7 +251,7 @@ class TelegramBot:
             # Guard against empty response (nothing to send)
             reply_content = response.content if response.content and response.content.strip() else None
             if reply_content:
-                await self._send_message_or_buttons(context, chat_id, reply_content)
+                await context.bot.send_message(chat_id=chat_id, text=reply_content)
             elif not response.tool_calls:
                 # 只有在「沒有文字」且「沒有呼叫工具」的情況下，才視為真正的沒有回應
                 await context.bot.send_message(

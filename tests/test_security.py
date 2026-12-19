@@ -103,6 +103,53 @@ class TestTelegram:
             await bot.app.process_update(Update(1, message=message))
         assert seen == [f"from {OWNER}"]
 
+    async def test_a_pressed_button_is_passed_on_by_its_label(self, bot, context):
+        label, sent, seen = "三" * 32, [], []
+
+        async def send_message(**message):
+            sent.append(message)
+
+        async def process(event, status_callback=None):
+            seen.append(event.content)
+            return AgentResponse(content="好")
+
+        async def nothing(*_, **__):
+            pass
+
+        context.bot.send_message, context.bot.send_chat_action, bot.gateway.process = send_message, nothing, process
+        payload = json.dumps({"__type": "inline_keyboard", "text": "選一個", "options": ["一", label]})
+        await bot._send_message_or_buttons(context, 1, payload)
+        keyboard = sent[0]["reply_markup"]
+        query = SimpleNamespace(
+            data=keyboard.inline_keyboard[1][0].callback_data, answer=nothing, edit_message_text=nothing,
+            message=SimpleNamespace(text="選一個", reply_markup=keyboard),
+        )
+        assert len(query.data.encode()) <= 64
+        await bot.handle_callback_query(SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=1)), context)
+        assert seen == [f"我選擇「{label}」"]
+
+        query.message = SimpleNamespace()
+        await bot.handle_callback_query(SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=1)), context)
+        assert len(seen) == 1 and "失效" in sent[-1]["text"]
+
+    async def test_only_the_tool_can_send_buttons_and_not_the_reply(self, bot, context):
+        sent, reply = [], json.dumps({"__type": "inline_keyboard", "text": "?", "options": ["一"]})
+
+        async def send_message(**message):
+            sent.append(message)
+
+        async def process(event, status_callback=None):
+            return AgentResponse(content=reply)
+
+        async def nothing(**_):
+            pass
+
+        context.bot.send_message, context.bot.send_chat_action, bot.gateway.process = send_message, nothing, process
+        message = SimpleNamespace(text="hi", from_user=SimpleNamespace(id=OWNER))
+        update = SimpleNamespace(message=message, effective_chat=SimpleNamespace(id=1), effective_user=SimpleNamespace(id=OWNER))
+        await bot.handle_message(update, context)
+        assert sent == [{"chat_id": 1, "text": reply}]
+
     async def test_updates_without_a_user_are_stopped(self, bot):
         with pytest.raises(ApplicationHandlerStop):
             await bot.refuse_strangers(SimpleNamespace(effective_user=None, message=None), None)
