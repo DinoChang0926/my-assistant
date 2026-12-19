@@ -12,4 +12,36 @@ services:
       API_PORT: ${AGENT_PORT:-8081}
     volumes:
       - ./storage:/app/storage
+      - sandbox-socket:/run/sandbox:ro
     restart: unless-stopped
+
+  # Runs the tools the assistant wrote itself. Off unless COMPOSE_PROFILES=self-made-tools is set in .env.
+  # Every line below takes something away from those tools; tests/sandbox attacks the result.
+  sandbox:
+    profiles: [self-made-tools]
+    build: ./sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    # The server starts every tool under another user and must be able to end it
+    cap_add: [SETUID, SETGID, KILL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 16
+    cpus: 1
+    # Docker makes this folder writable for everybody even in a read-only container
+    tmpfs: ["/dev/shm:size=64k,mode=755"]
+    # System V objects would outlive the tool that made them
+    sysctls:
+      kernel.shmmni: 0
+      kernel.msgmni: 0
+      kernel.sem: "0 0 0 0"
+    volumes:
+      - sandbox-socket:/run/sandbox
+    logging:
+      options: {max-size: 1m}
+    restart: unless-stopped
+
+volumes:
+  sandbox-socket:
