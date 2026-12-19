@@ -1,0 +1,29 @@
+# Attacks the real sandbox. From the project root:
+#   docker compose -f tests/sandbox/docker-compose.yml run --build --rm tests
+#   docker compose -f tests/sandbox/docker-compose.yml down -v
+name: my-assistant-sandbox-tests
+services:
+  sandbox:
+    # The settings of the real service are what is tested here
+    extends:
+      file: ../../docker-compose.yml
+      service: sandbox
+    profiles: !reset []
+    environment:
+      CANARY: must-not-be-readable
+    restart: "no"
+  tests:
+    image: python:3.11-slim
+    depends_on: [sandbox]
+    command: sh -c "pip install -q --root-user-action=ignore pytest pytest-asyncio && python -m pytest -q -p no:cacheprovider tests/sandbox"
+    working_dir: /repository
+    environment:
+      SANDBOX_SOCKET: /run/sandbox/socket
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ../../src:/repository/src:ro
+      - ../../tests:/repository/tests:ro
+      - ../../pyproject.toml:/repository/pyproject.toml:ro
+      - sandbox-socket:/run/sandbox:ro
+volumes:
+  sandbox-socket:
