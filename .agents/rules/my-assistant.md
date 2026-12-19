@@ -18,6 +18,7 @@ trigger: always_on
 - **工具 Schema 完整性**：`parameters` 必須符合 JSON Schema。`type: array` 必須包含 `items`，`type: object` 必須包含 `properties`，否則模型服務可能拒絕整個請求。
 - **工具欄位說明**：工具的每個欄位都必須有給模型看的說明，選項固定時列出選項，格式固定時附範例。`tests/test_mcp_tools.py` 會檢查每個欄位是否有說明。
 - **工具失敗要看得出來**：工具做不到要求的事時拋出例外，或回傳 `{"status": "error", "message": ...}`。其他回傳值都會被當成成功。
+- **工具參數錯誤要能改正**：工具在執行任何動作之前發現參數不對時，拋出 `InvalidToolArguments`，`AgentLoop` 才會要求模型改正。已經動作過的失敗不得使用這個例外，否則會重複執行。例外訊息會顯示給使用者，不得引用參數的值。
 - **模型後端可抽換**：大腦層只依賴 `src/core/interfaces.py` 的 `ChatModel`，不得直接呼叫特定廠商的 SDK。新增後端時實作該介面，並在 `src/main.py` 組裝。
 - **上下文長度由程式控制**：送出前必須經過 `fit_messages`。Ollama 在超過上下文長度時會直接丟棄舊訊息且不回報錯誤，不可依賴伺服器處理。
 - **單一事件迴圈**：Telegram 等感知層以非同步方式在主事件迴圈執行，不得另開執行緒；會阻塞的檔案操作使用 `asyncio.to_thread`。
