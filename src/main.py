@@ -22,16 +22,19 @@ from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
 from src.tools.registry import ToolRegistry
 from src.tools.toolbox import Toolbox
+from src.utils.recent_logs import RecentLogs
 
 MCP_BASE_URL = "http://127.0.0.1:8001"
 
 os.makedirs(settings.SESSION_STORAGE_PATH, exist_ok=True)
+recent_logs = RecentLogs(secrets=(settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY))
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
         logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
         logging.StreamHandler(sys.stdout),
+        recent_logs,
     ],
 )
 # httpx logs every request URL, and Telegram puts the bot token in the URL.
@@ -46,6 +49,8 @@ logger = logging.getLogger("src.main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # uvicorn keeps its messages from the root logger, and errors in a request are among them
+    logging.getLogger("uvicorn").addHandler(recent_logs)
     storage_path = Path(settings.SESSION_STORAGE_PATH)
     model = OpenAICompatibleChatModel(
         base_url=settings.LLM_BASE_URL,
@@ -70,7 +75,7 @@ async def lifespan(app: FastAPI):
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
-    rest_api.set_dependencies(gateway, registry, toolbox, conversations)
+    rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs)
 
     mcp_server = McpServerProcess(MCP_BASE_URL, settings.SESSION_STORAGE_PATH)
     telegram_bot = None
