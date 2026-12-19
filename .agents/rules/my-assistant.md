@@ -47,7 +47,7 @@ trigger: always_on
 # 除錯與記錄守則
 
 - **除錯 Log 來源必查順序**：
-    1. 對話檢視頁 `/inspect`：每一則訊息的模型呼叫、工具參數、結果與失敗原因。
+    1. 檢視頁 `/inspect`：每一則訊息的模型呼叫、工具參數、結果與失敗原因；「系統 log」分頁是這次啟動後的主程式 log。
     2. `storage/debug.log`：主程式 runtime log（由 `src/main.py` 的 `logging.FileHandler` 輸出）。
     3. `scripts/diagnose_output.txt`：診斷腳本彙整輸出。
     4. `storage/event_log.json`：事件摘要與近期流程狀態（非完整 traceback）。

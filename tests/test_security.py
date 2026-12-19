@@ -21,6 +21,7 @@ from src.core.events import AgentResponse
 from src.memory.conversations import ConversationStore
 from src.perception import rest_api, telegram_bot
 from src.perception.telegram_bot import TelegramBot
+from src.utils.recent_logs import RecentLogs
 
 OWNER = 7
 
@@ -199,12 +200,14 @@ class TestRestApi:
     async def test_conversations_are_shown_to_this_computer_only(self, tmp_path):
         store = ConversationStore(tmp_path)
         await store.append("s", [{"role": "user", "content": "<script>"}, {"role": "assistant", "content": "ok"}])
-        rest_api.set_dependencies(None, None, None, store)
+        rest_api.set_dependencies(None, None, None, store, RecentLogs())
         transport = httpx.ASGITransport(app=rest_api.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
             assert (await client.get("/turns")).json()["turns"][0]["question"] == "<script>"
             assert (await client.get("/turns", headers={"Origin": "https://evil.example"})).status_code == 403
             assert (await client.get("/turns", headers={"Host": "evil.example"})).status_code == 400
+            assert (await client.get("/logs")).json()["logs"] == []
+            assert (await client.get("/logs", headers={"Origin": "https://evil.example"})).status_code == 403
             page = await client.get("/inspect")
         assert "default-src 'none'" in page.headers["content-security-policy"]
         # Text from the model must never be parsed as HTML

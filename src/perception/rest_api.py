@@ -16,6 +16,7 @@ from src.perception.gateway import UnifiedGateway
 from src.perception.turn_view import describe_turn
 from src.tools.registry import ToolRegistry
 from src.tools.toolbox import OpenToolbox, Toolbox
+from src.utils.recent_logs import RecentLogs
 
 _INSPECTOR_PAGE = Path(__file__).with_name("inspector.html")
 # The page shows text from web pages and the model, so it may load nothing and talk to nobody else
@@ -42,13 +43,18 @@ class ChatRequest(BaseModel):
 
 
 def set_dependencies(
-    gateway: UnifiedGateway, tool_registry: ToolRegistry, toolbox: Toolbox, conversations: ConversationStore
+    gateway: UnifiedGateway,
+    tool_registry: ToolRegistry,
+    toolbox: Toolbox,
+    conversations: ConversationStore,
+    recent_logs: RecentLogs,
 ) -> None:
     """Called once from the lifespan in main.py."""
     app.state.gateway = gateway
     app.state.tool_registry = tool_registry
     app.state.toolbox = toolbox
     app.state.conversations = conversations
+    app.state.recent_logs = recent_logs
 
 
 def _dependency(name: str):
@@ -85,9 +91,16 @@ async def list_turns(limit: Annotated[int, Query(ge=1, le=500)] = 100):
     return {"turns": [describe_turn(turn) for turn in await _dependency("conversations").all_turns(limit)]}
 
 
+@app.get("/logs")
+def list_logs(after: Annotated[int, Query(ge=0)] = 0):
+    """The log of this run, oldest first. Numbers begin again at 1 when ``started`` changes."""
+    logs = _dependency("recent_logs")
+    return {"started": logs.started, "logs": logs.entries(after)}
+
+
 @app.get("/inspect", response_class=HTMLResponse)
 async def inspect():
-    """A page that shows /turns."""
+    """A page that shows /turns and /logs."""
     return HTMLResponse(_INSPECTOR_PAGE.read_text("utf-8"), headers={"Content-Security-Policy": _INSPECTOR_POLICY})
 
 
