@@ -14,7 +14,7 @@ trigger: always_on
 
 # 架構與穩定性守則
 
-- **對話歷史潔淨度**：背景資訊（記憶、時間、工具狀態）一律放進每輪重組的 system prompt，不得寫進使用者訊息。只有完整結束的回合才寫入對話紀錄。
+- **對話歷史潔淨度**：背景資訊（記憶、時間、工具狀態）一律放進每輪重組的 system prompt，不得寫進使用者訊息。只有完整結束的回合才成為對話歷史；失敗的回合以 `failed_messages` 保存，只供檢視。
 - **工具 Schema 完整性**：`parameters` 必須符合 JSON Schema。`type: array` 必須包含 `items`，`type: object` 必須包含 `properties`，否則模型服務可能拒絕整個請求。
 - **工具欄位說明**：工具的每個欄位都必須有給模型看的說明，選項固定時列出選項，格式固定時附範例。`tests/test_mcp_tools.py` 會檢查每個欄位是否有說明。
 - **工具失敗要看得出來**：工具做不到要求的事時拋出例外，或回傳 `{"status": "error", "message": ...}`。其他回傳值都會被當成成功。
@@ -46,9 +46,10 @@ trigger: always_on
 # 除錯與記錄守則
 
 - **除錯 Log 來源必查順序**：
-    1. `storage/debug.log`：主程式 runtime log（由 `src/main.py` 的 `logging.FileHandler` 輸出）。
-    2. `scripts/diagnose_output.txt`：診斷腳本彙整輸出。
-    3. `storage/event_log.json`：事件摘要與近期流程狀態（非完整 traceback）。
+    1. 對話檢視頁 `/inspect`：每一則訊息的模型呼叫、工具參數、結果與失敗原因。
+    2. `storage/debug.log`：主程式 runtime log（由 `src/main.py` 的 `logging.FileHandler` 輸出）。
+    3. `scripts/diagnose_output.txt`：診斷腳本彙整輸出。
+    4. `storage/event_log.json`：事件摘要與近期流程狀態（非完整 traceback）。
 - **除錯時必附資訊**：回報問題或提交修復前，必須附上「時間戳、模組名稱、錯誤堆疊/訊息、重現步驟、影響範圍」。
 - **高優先級錯誤處理**：模型沒有成功回覆時，先在 `storage/debug.log` 搜尋 `[Orchestrator]` 與 `[Model]`，確認是連線、上下文長度還是回應格式的問題，再決定修改方向。
 - **禁止以 event log 取代 runtime log**：`event_log.json` 僅供流程回溯，不得作為程式異常的唯一判斷依據。

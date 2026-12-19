@@ -60,6 +60,7 @@ class OpenAICompatibleChatModel(ChatModel):
             body = response.json()
             choice = body["choices"][0]
             message = choice["message"]
+            usage = body.get("usage") or {}
             reply = ChatReply(
                 content=(message.get("content") or "").strip(),
                 tool_calls=[
@@ -71,14 +72,15 @@ class OpenAICompatibleChatModel(ChatModel):
                     for index, call in enumerate(message.get("tool_calls") or [])
                 ],
                 finish_reason=choice.get("finish_reason") or "stop",
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
             )
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ChatModelError(f"模型服務的回應格式不符：{response.text[:_ERROR_BODY_LIMIT]}") from error
 
-        usage = body.get("usage") or {}
         logger.info(
             "[Model] prompt_tokens=%s completion_tokens=%s finish=%s tool_calls=%s",
-            usage.get("prompt_tokens"), usage.get("completion_tokens"), reply.finish_reason,
+            reply.prompt_tokens, reply.completion_tokens, reply.finish_reason,
             [call.name for call in reply.tool_calls],
         )
         return reply

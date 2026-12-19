@@ -107,7 +107,7 @@ async def test_a_password_in_an_error_message_does_not_reach_the_log(caplog):
 
 
 async def test_skills_endpoints_list_tools_from_every_source(registry):
-    rest_api.set_dependencies(None, registry, Toolbox([registry, FakeToolSource("mcp", available=False)]))
+    rest_api.set_dependencies(None, registry, Toolbox([registry, FakeToolSource("mcp", available=False)]), None)
     transport = httpx.ASGITransport(app=rest_api.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         listing = (await client.get("/skills")).json()

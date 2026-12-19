@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
 from src.memory.redaction import redact_secrets
+from src.perception.turn_view import describe_turn
 
 
 def turn(text):
@@ -36,6 +37,26 @@ class TestConversationStore:
         file.write_bytes(file.read_bytes() + b'{"messages": [{"ro')
         await store.append("s", turn("second"))
         assert [messages[0]["content"] for messages in await store.recent_turns("s", 5)] == ["first", "second"]
+
+    async def test_turns_of_every_session_are_listed_newest_first(self, tmp_path):
+        store = ConversationStore(tmp_path)
+        assert await store.all_turns(5) == []
+        for session, text in (("a", "1"), ("a", "2"), ("a", "3")):
+            await store.append(session, turn(text))
+        assert [stored["messages"][0]["content"] for stored in await store.all_turns(2)] == ["3", "2"]
+        await store.append("b", turn("4"))
+        assert len({stored["conversation"] for stored in await store.all_turns(5)}) == 2
+
+    async def test_turns_stored_by_an_older_version_can_be_examined(self, tmp_path):
+        call = secret_call("send", {"a": 1})
+        result = {"role": "tool", "tool_call_id": "c1", "content": '{"status": "error", "message": "壞了"}'}
+        old = {"time": "2026-01-01T00:00:00", "messages": [turn("hi")[0], call, result, turn("hi")[1]]}
+        (tmp_path / "old.jsonl").write_text(json.dumps(old) + "\n", "utf-8")
+        [stored] = await ConversationStore(tmp_path).all_turns(5)
+        described = describe_turn(stored)
+        assert described["has_problem"] and described["reply"] == "ok"
+        [step] = described["steps"]
+        assert (step["name"], step["arguments"], step["succeeded"]) == ("send", '{"a": 1}', False)
 
     async def test_long_tool_results_are_stored_shortened(self, tmp_path):
         store = ConversationStore(tmp_path)

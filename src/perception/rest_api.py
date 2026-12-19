@@ -1,17 +1,28 @@
 import uuid
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated, Optional
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.config import settings
 from src.core.events import AgentEvent, AgentResponse, InputSource
+from src.memory.conversations import ConversationStore
 from src.perception.gateway import UnifiedGateway
+from src.perception.turn_view import describe_turn
 from src.tools.registry import ToolRegistry
 from src.tools.toolbox import OpenToolbox, Toolbox
+
+_INSPECTOR_PAGE = Path(__file__).with_name("inspector.html")
+# The page shows text from web pages and the model, so it may load nothing and talk to nobody else
+_INSPECTOR_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 
 
 def _refuse_other_sites(origin: Annotated[Optional[str], Header()] = None) -> None:
@@ -30,11 +41,14 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = None
 
 
-def set_dependencies(gateway: UnifiedGateway, tool_registry: ToolRegistry, toolbox: Toolbox) -> None:
+def set_dependencies(
+    gateway: UnifiedGateway, tool_registry: ToolRegistry, toolbox: Toolbox, conversations: ConversationStore
+) -> None:
     """Called once from the lifespan in main.py."""
     app.state.gateway = gateway
     app.state.tool_registry = tool_registry
     app.state.toolbox = toolbox
+    app.state.conversations = conversations
 
 
 def _dependency(name: str):
@@ -63,6 +77,18 @@ async def chat(request: ChatRequest):
         content=request.content,
     )
     return await _dependency("gateway").process(event)
+
+
+@app.get("/turns")
+async def list_turns(limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    """What was said and what every step did, newest first. Turns that failed are included."""
+    return {"turns": [describe_turn(turn) for turn in await _dependency("conversations").all_turns(limit)]}
+
+
+@app.get("/inspect", response_class=HTMLResponse)
+async def inspect():
+    """A page that shows /turns."""
+    return HTMLResponse(_INSPECTOR_PAGE.read_text("utf-8"), headers={"Content-Security-Policy": _INSPECTOR_POLICY})
 
 
 @app.get("/skills")
