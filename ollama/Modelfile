@@ -1,0 +1,5 @@
+# ollama create my-assistant-qwen3 -f ollama/Modelfile
+# Reuses the qwen3:8b weights. Only the context length differs: Ollama's default was 4096
+# on the development machine, which is too short for the tool descriptions plus a conversation.
+FROM qwen3:8b
+PARAMETER num_ctx 8192

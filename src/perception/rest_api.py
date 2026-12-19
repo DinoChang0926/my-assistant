@@ -1,83 +1,100 @@
-from fastapi import FastAPI, HTTPException
-from typing import Optional, Any
-from pydantic import BaseModel
-from src.core.events import AgentEvent, InputSource, AgentResponse
-from src.perception.gateway import UnifiedGateway
 import uuid
+from dataclasses import asdict
+from typing import Annotated, Optional
+from urllib.parse import urlsplit
 
-app = FastAPI(title="AI Agent API")
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-import logging
-logger = logging.getLogger(__name__)
+from src.config import settings
+from src.core.events import AgentEvent, AgentResponse, InputSource
+from src.perception.gateway import UnifiedGateway
+from src.tools.registry import ToolRegistry
+from src.tools.toolbox import OpenToolbox, Toolbox
 
-# 依賴透過 app.state 注入，避免模組級全域變數
-# 請在 main.py lifespan 中呼叫 rest_api.set_gateway() / rest_api.set_tool_registry()
+
+def _refuse_other_sites(origin: Annotated[Optional[str], Header()] = None) -> None:
+    """Any page open in the user's browser can send requests to localhost, but it cannot hide its origin."""
+    if origin is not None and urlsplit(origin).hostname not in settings.api_allowed_hosts:
+        raise HTTPException(status_code=403, detail="Requests from other web sites are not allowed")
+
+
+app = FastAPI(title="AI Agent API", dependencies=[Depends(_refuse_other_sites)])
+# Without this check a web site could point its own name at 127.0.0.1 and read the answers
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.api_allowed_hosts)
+
 
 class ChatRequest(BaseModel):
     content: str
     session_id: Optional[str] = None
 
+
+def set_dependencies(gateway: UnifiedGateway, tool_registry: ToolRegistry, toolbox: Toolbox) -> None:
+    """Called once from the lifespan in main.py."""
+    app.state.gateway = gateway
+    app.state.tool_registry = tool_registry
+    app.state.toolbox = toolbox
+
+
+def _dependency(name: str):
+    dependency = getattr(app.state, name, None)
+    if dependency is None:
+        raise HTTPException(status_code=503, detail=f"{name} not initialized")
+    return dependency
+
+
+async def _open_toolbox() -> OpenToolbox:
+    return await _dependency("toolbox").open(None)
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
 
+
 @app.post("/chat", response_model=AgentResponse)
 async def chat(request: ChatRequest):
-    if not hasattr(app.state, "gateway") or app.state.gateway is None:
-        raise HTTPException(status_code=503, detail="Gateway not initialized")
-    
+    """Send metadata.session_id back as session_id to continue the same conversation."""
     event = AgentEvent(
         event_id=str(uuid.uuid4()),
         source=InputSource.API,
         session_id=request.session_id or str(uuid.uuid4()),
-        content=request.content
+        content=request.content,
     )
-    
-    response = await app.state.gateway.process(event)
-    return response
+    return await _dependency("gateway").process(event)
 
-# Skills (Tools) Management Endpoints
+
 @app.get("/skills")
 async def list_skills():
-    """List all available tools/skills with metadata."""
-    if not hasattr(app.state, "tool_registry") or app.state.tool_registry is None:
-        raise HTTPException(status_code=503, detail="ToolRegistry not initialized")
-    
-    # Return full schema for each tool to provide "how to use" info
+    """List every tool the assistant can use right now, with its parameter schema."""
+    toolbox = await _open_toolbox()
     return {
-        "total": len(app.state.tool_registry._tools),
-        "skills": app.state.tool_registry.get_all_schemas()
+        "total": len(toolbox.specs),
+        "skills": [asdict(spec) for spec in toolbox.specs],
+        "unavailable_sources": toolbox.unavailable,
     }
+
 
 @app.post("/skills/reload")
 async def reload_skills():
-    """Trigger a hot-reload of all static and dynamic tools."""
-    if not hasattr(app.state, "tool_registry") or app.state.tool_registry is None:
-        raise HTTPException(status_code=503, detail="ToolRegistry not initialized")
-    result = await app.state.tool_registry.refresh()
+    """Load the in-process tool modules again. MCP tools are always read live."""
     return {
         "status": "success",
         "message": "Skills reloaded successfully",
-        "data": result
+        "data": await _dependency("tool_registry").refresh(),
     }
+
 
 @app.get("/skills/{name}")
 async def get_skill_details(name: str):
-    """Get detailed schema for a specific skill."""
-    if not hasattr(app.state, "tool_registry") or app.state.tool_registry is None:
-        raise HTTPException(status_code=503, detail="ToolRegistry not initialized")
-    tool = app.state.tool_registry.get_tool(name)
-    if not tool:
-        raise HTTPException(status_code=404, detail=f"Skill '{name}' not found")
-    return tool.to_schema()
+    for spec in (await _open_toolbox()).specs:
+        if spec.name == name:
+            return asdict(spec)
+    raise HTTPException(status_code=404, detail=f"Skill '{name}' not found")
 
-# Legacy Endpoints (Optional: Keep for backward compatibility or deprecate)
+
+# Kept for existing callers of the old path
 @app.post("/system/tools/refresh")
 async def refresh_tools():
     return await reload_skills()
-
-def set_gateway(g: UnifiedGateway):
-    app.state.gateway = g
-
-def set_tool_registry(r: Any):
-    app.state.tool_registry = r

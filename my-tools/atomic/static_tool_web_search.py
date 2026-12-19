@@ -1,4 +1,12 @@
-async def web_search(query: str, max_results: int = 5) -> dict:
+from typing import Annotated
+
+from pydantic import Field
+
+
+async def web_search(
+    query: Annotated[str, Field(description="搜尋關鍵字")],
+    max_results: Annotated[int, Field(description="最多回傳幾筆")] = 5,
+) -> dict:
     """搜尋網頁內容。輸入查詢字串，回傳包含標題、內容摘要與連結的列表。"""
     from duckduckgo_search import DDGS
 

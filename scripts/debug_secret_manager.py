@@ -22,4 +22,4 @@ if __name__ == "__main__":
     
     # 嘗試讀回
     val = SecretManager.get(service, username)
-    print(f"Read back value: {val}")
+    print(f"Read back the same value: {val == password}")
