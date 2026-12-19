@@ -1,5 +1,6 @@
 import json
 
+from src.core.interfaces import InvalidToolArguments
 from src.tools.base import BaseTool
 
 MAX_OPTIONS = 8
@@ -31,14 +32,14 @@ class SendTelegramButtonsTool(BaseTool):
     async def execute(self, **kwargs) -> dict:
         text, options = kwargs.get("text"), kwargs.get("options")
         if not isinstance(text, str) or not text.strip():
-            raise ValueError("缺少 text")
+            raise InvalidToolArguments("缺少 text")
         if not isinstance(options, list) or not all(isinstance(option, str) and option.strip() for option in options):
-            raise ValueError('options 必須是文字列表，例如 ["確認", "取消"]')
+            raise InvalidToolArguments('options 必須是文字列表，例如 ["確認", "取消"]')
         options = list(dict.fromkeys(option.strip() for option in options))
         if not 1 <= len(options) <= MAX_OPTIONS:
-            raise ValueError(f"options 必須有 1 到 {MAX_OPTIONS} 個")
+            raise InvalidToolArguments(f"options 必須有 1 到 {MAX_OPTIONS} 個")
         if any(len(option) > LABEL_LENGTH_LIMIT for option in options):
-            raise ValueError(f"每個選項最多 {LABEL_LENGTH_LIMIT} 字，請縮短")
+            raise InvalidToolArguments(f"每個選項最多 {LABEL_LENGTH_LIMIT} 字，請縮短")
 
         # telegram_bot.py recognises this form and turns it into buttons
         await kwargs["status_callback"](json.dumps({"__type": "inline_keyboard", "text": text, "options": options}))

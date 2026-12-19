@@ -79,6 +79,19 @@ class ToolSourceUnavailable(Exception):
     """The whole source is unreachable, as opposed to one tool failing."""
 
 
+class InvalidToolArguments(ValueError):
+    """Raised by a tool before it has done anything, so the call can be corrected and repeated safely."""
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    succeeded: bool
+    text: str
+    """What the model is told."""
+    problem: str = ""
+    """Why the call was rejected. Only set if the tool did nothing, so repeating it is safe."""
+
+
 class ToolSource(ABC):
     """A place tools come from. Re-read every turn, so tools may appear or vanish between turns."""
 

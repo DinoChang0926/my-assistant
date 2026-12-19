@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
 from src.memory.redaction import redact_secrets
+from src.memory.turns import without_failed_calls
 from src.perception.turn_view import describe_turn
 
 
@@ -57,6 +58,26 @@ class TestConversationStore:
         assert described["has_problem"] and described["reply"] == "ok"
         [step] = described["steps"]
         assert (step["name"], step["arguments"], step["succeeded"]) == ("send", '{"a": 1}', False)
+
+    async def test_failed_calls_are_left_out_of_the_history_but_stay_on_disk(self, tmp_path):
+        store = ConversationStore(tmp_path)
+        wrong, right = secret_call("send", {"bad": 1}), secret_call("send", {"good": 1})
+        results = [{"role": "tool", "tool_call_id": "c1", "content": text} for text in ("error", "ok")]
+        messages = [turn("hi")[0], wrong, results[0], right, results[1], turn("hi")[1]]
+        steps = [{"kind": "tool", "name": "send", "succeeded": succeeded, "seconds": 0} for succeeded in (False, True)]
+        await store.append("s", messages, "api", steps)
+        assert await store.recent_turns("s", 1) == [[turn("hi")[0], right, results[1], turn("hi")[1]]]
+        assert (await store.all_turns(1))[0]["messages"] == messages
+
+    async def test_only_the_failed_one_of_several_calls_in_a_message_is_left_out(self, tmp_path):
+        both = secret_call("a", {})
+        both["tool_calls"] = [*both["tool_calls"], *secret_call("b", {}, "c2")["tool_calls"]]
+        results = [
+            {"role": "tool", "tool_call_id": "c1", "content": '{\n  "status": "error"\n}'},
+            {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+        ]
+        old = {"time": "", "messages": [turn("hi")[0], both, *results, turn("hi")[1]]}
+        assert without_failed_calls(old) == [turn("hi")[0], secret_call("b", {}, "c2"), results[1], turn("hi")[1]]
 
     async def test_long_tool_results_are_stored_shortened(self, tmp_path):
         store = ConversationStore(tmp_path)

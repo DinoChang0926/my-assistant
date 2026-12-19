@@ -31,16 +31,18 @@ def calls(name: str, arguments=None, raw: str | None = None, call_id: str = "cal
 class FakeToolSource(ToolSource):
     label = "fake"
 
-    def __init__(self, label="fake", available=True, **results):
+    def __init__(self, label="fake", available=True, schemas=None, **results):
         self.label = label
         self.available = available
+        self.schemas = schemas or {}
         self.results = results
         self.received: list[tuple[str, dict]] = []
 
     async def list_specs(self, context):
         if not self.available:
             raise ToolSourceUnavailable("connection refused")
-        return [ToolSpec(name, f"does {name}", {"type": "object", "properties": {}}) for name in self.results]
+        anything = {"type": "object", "properties": {}}
+        return [ToolSpec(name, f"does {name}", self.schemas.get(name, anything)) for name in self.results]
 
     async def call(self, name, arguments, context):
         self.received.append((name, arguments))

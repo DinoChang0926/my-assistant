@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Sequence
 
+from src.memory.turns import without_failed_calls
 from src.utils.text import shorten
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ _STORED_RESULT_CHARACTERS = 500
 
 class ConversationStore:
     """
-    Complete turns are stored under "messages" and are the history given to the model.
+    Complete turns are stored under "messages". They are the history given to the model, without failed tool calls.
     Failed turns are stored under "failed_messages", for people to examine. They never become history,
     so history never ends in an unanswered tool call.
     """
@@ -59,7 +60,8 @@ class ConversationStore:
     def _read(cls, path: Path, limit: int) -> list[list[dict]]:
         if not path.exists():
             return []
-        return list(deque((turn["messages"] for turn in cls._read_lines(path) if "messages" in turn), maxlen=limit))
+        turns = deque((turn for turn in cls._read_lines(path) if "messages" in turn), maxlen=limit)
+        return [without_failed_calls(turn) for turn in turns]
 
     def _read_all(self, limit: int) -> list[dict]:
         turns = [

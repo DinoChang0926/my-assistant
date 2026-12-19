@@ -4,7 +4,10 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from src.core.interfaces import ToolContext, ToolSource, ToolSourceUnavailable, ToolSpec
+from src.core.interfaces import (
+    InvalidToolArguments, ToolContext, ToolOutcome, ToolSource, ToolSourceUnavailable, ToolSpec,
+)
+from src.tools.arguments import example_arguments, find_argument_problems
 
 logger = logging.getLogger(__name__)
 
@@ -19,21 +22,37 @@ class OpenToolbox:
     _owners: dict[str, ToolSource]
     _context: Optional[ToolContext]
 
-    async def call(self, name: str, arguments: dict) -> tuple[bool, str]:
+    async def call(self, name: str, arguments: dict) -> ToolOutcome:
         """Run a tool. Failures become text, so the model can react to them."""
         source = self._owners.get(name)
         if source is None or self._context is None:
-            return False, f"沒有名為 {name} 的工具"
+            return rejected(f"沒有名為 {name} 的工具")
+        schema = next(spec.parameters for spec in self.specs if spec.name == name)
+        problems = find_argument_problems(schema, arguments)
+        if problems:
+            return self._reject(name, "；".join(problems), schema)
         logger.info("[Tool] start name=%s", name)
         try:
             result = await source.call(name, arguments, self._context)
+        except InvalidToolArguments as error:
+            return self._reject(name, str(error), schema)
         except Exception as error:
             # The message can quote the arguments, and those may contain a password
             logger.warning("[Tool] failed name=%s error=%s", name, type(error).__name__)
-            return False, f"工具執行失敗：{type(error).__name__}: {error}"[:_RESULT_CHARACTER_LIMIT]
+            return ToolOutcome(False, f"工具執行失敗：{type(error).__name__}: {error}"[:_RESULT_CHARACTER_LIMIT])
         succeeded = not _reports_error(result)
         logger.info("[Tool] end name=%s succeeded=%s", name, succeeded)
-        return succeeded, _to_text(result)[:_RESULT_CHARACTER_LIMIT]
+        return ToolOutcome(succeeded, _to_text(result)[:_RESULT_CHARACTER_LIMIT])
+
+    @staticmethod
+    def _reject(name: str, problem: str, schema: dict) -> ToolOutcome:
+        logger.warning("[Tool] rejected name=%s", name)
+        return rejected(problem, f"正確的格式範例：{json.dumps(example_arguments(schema), ensure_ascii=False)}")
+
+
+def rejected(problem: str, advice: str = "") -> ToolOutcome:
+    """A call that was refused before anything happened."""
+    return ToolOutcome(False, f"工具沒有執行。{problem}。{advice}", problem)
 
 
 class Toolbox:
