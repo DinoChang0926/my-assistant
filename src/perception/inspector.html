@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>對話檢視</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f6f6f4, #171816);
+    --card: light-dark(#ffffff, #20221f);
+    --line: light-dark(#dcdcd6, #363934);
+    --text: light-dark(#20221f, #e9eae5);
+    --quiet: light-dark(#63665e, #a1a59b);
+    --bad: light-dark(#b3261e, #ff9a8f);
+    --bad-page: light-dark(#fdecea, #3a2220);
+    --good: light-dark(#2c6e3f, #8fd3a2);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.6 system-ui, "Microsoft JhengHei", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; margin-bottom: 16px; }
+  select { font: inherit; padding: 4px 8px; }
+  #status { color: var(--quiet); margin-left: auto; }
+  details.turn { background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; }
+  details.turn > summary { display: grid; grid-template-columns: 92px 1fr auto; gap: 12px; padding: 10px 14px; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 8px; }
+  .time, .quiet { color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .question { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bad { color: var(--bad); }
+  .good { color: var(--good); }
+  .body { border-top: 1px solid var(--line); padding: 12px 14px; }
+  .label { color: var(--quiet); font-size: 13px; margin: 12px 0 2px; }
+  .label:first-child { margin-top: 0; }
+  .text, pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  ol { margin: 4px 0 0; padding: 0; list-style: none; }
+  li { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 6px; }
+  li.problem { background: var(--bad-page); border-color: var(--bad); }
+  .step { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+  .step .quiet { margin-left: auto; }
+  pre { font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  @media (max-width: 560px) { details.turn > summary { grid-template-columns: 1fr auto; } .question { grid-column: 1 / -1; grid-row: 2; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>對話檢視</h1>
+  <div class="controls">
+    <label><input type="checkbox" id="problems"> 只看有問題的</label>
+    <label>對話 <select id="conversation"><option value="">全部</option></select></label>
+    <span id="status" role="status"></span>
+  </div>
+  <div id="turns"></div>
+</main>
+<script>
+// Everything shown here may come from a web page or the model, so it is only ever added as text.
+const SOURCES = { telegram: "Telegram", api: "API" };
+const OUTCOMES = { text: "用文字回答", tools: "要求使用工具", empty: "回傳空白", failed: "沒有回應" };
+const REFRESH_MILLISECONDS = 5000;
+const byId = id => document.getElementById(id);
+const open = new Set();
+let turns = [];
+let received = "";
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function readable(text) {
+  try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
+}
+
+function section(parent, label, text, tag = "div") {
+  parent.append(element("div", "label", label), element(tag, "text", text || "（空白）"));
+}
+
+function showStep(step) {
+  const isTool = step.kind === "tool";
+  const isBad = isTool ? step.succeeded !== true : ["empty", "failed"].includes(step.outcome) || step.finish_reason === "length";
+  const item = element("li", isBad ? "problem" : "");
+  const line = element("div", "step");
+  line.append(element("strong", "", isTool ? `工具 ${step.name}` : "模型"));
+  const outcome = isTool
+    ? (step.succeeded === true ? "成功" : step.succeeded === false ? "失敗" : "執行到一半就中斷")
+    : OUTCOMES[step.outcome] + (step.finish_reason === "length" ? "，超過長度被截斷" : "");
+  line.append(element("span", isBad ? "bad" : "good", outcome));
+  const numbers = [];
+  if (step.prompt_tokens != null) numbers.push(`讀入 ${step.prompt_tokens}、產生 ${step.completion_tokens} tokens`);
+  if (step.seconds != null) numbers.push(`${step.seconds} 秒`);
+  line.append(element("span", "quiet", numbers.join("　")));
+  item.append(line);
+  if (isTool && step.arguments !== undefined) {
+    section(item, "模型填的參數", readable(step.arguments), "pre");
+    section(item, "工具的結果", readable(step.result), "pre");
+  }
+  return item;
+}
+
+function showTurn(turn) {
+  const key = `${turn.conversation} ${turn.time} ${turn.question}`;
+  const card = element("details", "turn");
+  card.open = open.has(key);
+  card.addEventListener("toggle", () => card.open ? open.add(key) : open.delete(key));
+
+  const summary = element("summary");
+  const time = element("span", "time", turn.time.slice(5, 16).replace("T", " "));
+  time.title = turn.time;
+  const state = turn.failed ? "整輪失敗" : turn.has_problem ? "過程有問題" : "正常";
+  summary.append(time, element("span", "question", turn.question), element("span", turn.has_problem ? "bad" : "good", state));
+
+  const body = element("div", "body");
+  section(body, `你說（${SOURCES[turn.source] || "來源未記錄"}，對話 ${turn.conversation}）`, turn.question);
+  body.append(element("div", "label", "過程"));
+  if (turn.steps.length) {
+    const steps = element("ol");
+    steps.append(...turn.steps.map(showStep));
+    body.append(steps);
+  } else {
+    body.append(element("div", "quiet", "沒有使用工具，或沒有記錄"));
+  }
+  section(body, turn.failed ? "失敗原因" : "助理回覆", turn.reply);
+  card.append(summary, body);
+  return card;
+}
+
+function show() {
+  const conversation = byId("conversation").value;
+  const shown = turns.filter(turn =>
+    (!byId("problems").checked || turn.has_problem) && (!conversation || turn.conversation === conversation));
+  byId("turns").replaceChildren(...shown.map(showTurn));
+  if (!shown.length) byId("turns").append(element("p", "quiet", turns.length ? "沒有符合的對話。" : "還沒有任何對話。"));
+}
+
+function listConversations() {
+  const select = byId("conversation");
+  const known = new Set([...select.options].map(option => option.value));
+  for (const { conversation, source } of turns) {
+    if (known.has(conversation)) continue;
+    known.add(conversation);
+    const option = element("option", "", `${SOURCES[source] || "對話"} ${conversation}`);
+    option.value = conversation;
+    select.append(option);
+  }
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("turns");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const text = await response.text();
+    if (text !== received) {
+      received = text;
+      turns = JSON.parse(text).turns;
+      listConversations();
+      show();
+    }
+    byId("status").textContent = `${new Date().toLocaleTimeString("zh-TW", { hour12: false })} 更新`;
+  } catch (error) {
+    byId("status").textContent = `讀不到資料，服務可能沒有啟動（${error.message}）`;
+  }
+  setTimeout(refresh, REFRESH_MILLISECONDS);
+}
+
+byId("problems").addEventListener("change", show);
+byId("conversation").addEventListener("change", show);
+refresh();
+</script>
+</body>
+</html>

@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
@@ -8,6 +10,7 @@ from src.core.events import AgentEvent, InputSource
 from src.core.interfaces import ChatModel, ChatModelError
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
+from src.perception.turn_view import describe_turn
 from src.tools.toolbox import Toolbox
 from tests.fakes import FakeToolSource, ScriptedChatModel, calls, says
 
@@ -76,10 +79,69 @@ async def test_the_answer_of_a_failing_server_is_not_logged(tmp_path, caplog):
     assert "failed" in caplog.text and "hunter2" not in caplog.text
 
 
-async def test_a_failed_turn_is_reported_and_not_stored(tmp_path):
+async def test_a_failed_turn_is_reported_and_does_not_become_history(tmp_path):
     response = await send(build(tmp_path, ScriptedChatModel(ChatModelError("無法連線到模型服務"))), "嗨")
     assert "無法連線到模型服務" in response.content
-    assert not (tmp_path / "conversations").exists()
+    model = ScriptedChatModel(says("好"))
+    await send(build(tmp_path, model), "再試一次")
+    assert [message["content"] for message in model.requests[0]["messages"][1:]] == ["再試一次"]
+
+
+async def stored_turns(tmp_path):
+    return [describe_turn(turn) for turn in await ConversationStore(tmp_path / "conversations").all_turns(10)]
+
+
+async def test_every_step_of_a_turn_can_be_examined(tmp_path):
+    model = ScriptedChatModel(says(""), calls("send", {"to": "a"}), calls("save", {"b": 1}), says("抱歉"))
+    await send(build(tmp_path, model, FakeToolSource(send=RuntimeError("offline"), save="ok")), "寄信")
+    [turn] = await stored_turns(tmp_path)
+    assert (turn["question"], turn["reply"], turn["source"]) == ("寄信", "抱歉", "api")
+    assert not turn["failed"] and turn["has_problem"]
+    outcomes = [step.get("outcome", step.get("succeeded")) for step in turn["steps"]]
+    assert outcomes == ["empty", "tools", False, "tools", True, "text"]
+    assert all(step["seconds"] >= 0 for step in turn["steps"])
+    failure, success = turn["steps"][2], turn["steps"][4]
+    assert failure["arguments"] == '{"to": "a"}' and "offline" in failure["result"]
+    assert success["arguments"] == '{"b": 1}' and success["result"] == "ok"
+
+
+async def test_a_failed_turn_can_be_examined(tmp_path):
+    reason = "模型服務回傳 400：最多 8192 tokens"
+    model = ScriptedChatModel(calls("create_event"), ChatModelError(reason))
+    await send(build(tmp_path, model, FakeToolSource(create_event="ok")), "建立行程")
+    [turn] = await stored_turns(tmp_path)
+    assert turn["failed"] and turn["question"] == "建立行程" and reason in turn["reply"]
+    assert [step.get("outcome", step.get("succeeded")) for step in turn["steps"]] == ["tools", True, "failed"]
+
+
+async def test_a_tool_that_was_still_running_is_shown_as_interrupted(tmp_path):
+    class SlowSource(FakeToolSource):
+        async def call(self, name, arguments, context):
+            await asyncio.sleep(30)
+
+    response = await send(build(tmp_path, ScriptedChatModel(calls("slow")), SlowSource(slow=""), timeout=0.1), "嗨")
+    assert response.tool_calls == []
+    [turn] = await stored_turns(tmp_path)
+    assert turn["failed"] and turn["steps"][-1]["name"] == "slow" and turn["steps"][-1]["succeeded"] is None
+
+
+async def test_an_unexpected_error_can_be_examined_and_is_still_raised(tmp_path):
+    with pytest.raises(KeyError):
+        await send(build(tmp_path, ScriptedChatModel(KeyError("bug"))), "嗨")
+    [turn] = await stored_turns(tmp_path)
+    assert turn["failed"] and "KeyError" in turn["reply"]
+
+
+async def test_the_failure_is_explained_even_if_it_cannot_be_stored(tmp_path, caplog):
+    (tmp_path / "conversations").write_text("a file where the directory should be")
+    response = await send(build(tmp_path, ScriptedChatModel(ChatModelError("連線中斷"))), "嗨")
+    assert "連線中斷" in response.content and "was not stored" in caplog.text
+
+
+async def test_a_password_in_a_failed_turn_is_not_stored(tmp_path):
+    await send(build(tmp_path, ScriptedChatModel(ChatModelError("HTTP 400: hunter2"))), "記住密碼 hunter2")
+    written = "".join(path.read_text("utf-8") for path in tmp_path.rglob("*") if path.is_file())
+    assert "沒有保存" in written and "hunter2" not in written
 
 
 async def test_a_memo_is_saved_even_when_the_model_is_down(tmp_path):
