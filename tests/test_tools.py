@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 
 import httpx
@@ -49,10 +50,25 @@ async def test_buttons_reach_the_callback_and_the_model_cannot_replace_it(regist
     async def callback(message):
         sent.append(message)
 
-    buttons = {"text": "?", "buttons": [[{"text": "好", "callback_data": "yes"}]], "status_callback": "fake"}
+    buttons = {"text": "?", "options": ["好", "不好"], "status_callback": "fake"}
     result = await registry.call("send_telegram_buttons", buttons, ToolContext("t", RoleRegistry.SUPERVISOR, callback))
     assert result["status"] == "success"
-    assert "inline_keyboard" in sent[0]
+    assert json.loads(sent[0]) == {"__type": "inline_keyboard", "text": "?", "options": ["好", "不好"]}
+
+
+@pytest.mark.parametrize("arguments", [
+    {"options": ["好"]},
+    {"text": "?"},
+    {"text": "?", "options": []},
+    {"text": "?", "options": "好"},
+    {"text": "?", "options": {"items": ["好"]}},
+    {"text": "?", "options": ["好", " "]},
+    {"text": "?", "options": ["長" * 33]},
+    {"text": "?", "options": [str(number) for number in range(9)]},
+])
+async def test_buttons_that_could_not_be_shown_are_refused(registry, arguments):
+    with pytest.raises(ValueError, match="text|options|選項"):
+        await registry.call("send_telegram_buttons", arguments, CHAT)
 
 
 def test_incomplete_schemas_are_found():
