@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>對話檢視</title>
+<title>檢視</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -20,9 +20,21 @@
   body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.6 system-ui, "Microsoft JhengHei", sans-serif; }
   main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
   h1 { font-size: 22px; margin: 0 0 12px; }
+  [hidden] { display: none !important; }
+  nav { display: flex; gap: 20px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+  nav button { font: inherit; color: var(--quiet); background: none; border: 0; border-bottom: 3px solid transparent; padding: 6px 2px; cursor: pointer; }
+  nav button[aria-pressed="true"] { color: var(--text); border-color: currentColor; font-weight: 600; }
+  button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .action { font: inherit; font-size: 13px; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; margin-top: 12px; cursor: pointer; }
+  .controls .action { margin-top: 0; }
+  input[type="search"] { font: inherit; padding: 4px 8px; min-width: 0; width: 220px; }
+  .log { display: grid; grid-template-columns: 112px 76px 1fr; gap: 2px 12px; padding: 5px 10px; border-bottom: 1px solid var(--line); }
+  .log pre { grid-column: 3; }
+  .log .name { font-size: 12px; }
+  .log.problem { background: var(--bad-page); }
   .controls { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; margin-bottom: 16px; }
   select { font: inherit; padding: 4px 8px; }
-  #status { color: var(--quiet); margin-left: auto; }
+  #status { color: var(--quiet); font-size: 13px; margin: 0 0 10px; }
   details.turn { background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; }
   details.turn > summary { display: grid; grid-template-columns: 92px 1fr auto; gap: 12px; padding: 10px 14px; cursor: pointer; list-style: none; }
   summary::-webkit-details-marker { display: none; }
@@ -41,18 +53,28 @@
   .step { display: flex; flex-wrap: wrap; gap: 2px 14px; }
   .step .quiet { margin-left: auto; }
   pre { font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  @media (max-width: 560px) { details.turn > summary { grid-template-columns: 1fr auto; } .question { grid-column: 1 / -1; grid-row: 2; } }
+  @media (max-width: 560px) { .log { grid-template-columns: auto 1fr; } .log .name, .log pre { grid-column: 1 / -1; } details.turn > summary { grid-template-columns: 1fr auto; } .question { grid-column: 1 / -1; grid-row: 2; } }
 </style>
 </head>
 <body>
 <main>
-  <h1>對話檢視</h1>
-  <div class="controls">
+  <h1>檢視</h1>
+  <nav>
+    <button type="button" id="show-turns" aria-pressed="true">對話</button>
+    <button type="button" id="show-logs" aria-pressed="false">系統 log</button>
+  </nav>
+  <div class="controls" id="turn-controls">
     <label><input type="checkbox" id="problems"> 只看有問題的</label>
     <label>對話 <select id="conversation"><option value="">全部</option></select></label>
-    <span id="status" role="status"></span>
   </div>
+  <div class="controls" id="log-controls" hidden>
+    <label><input type="checkbox" id="log-problems"> 只看警告和錯誤</label>
+    <label>搜尋 <input type="search" id="log-search"></label>
+    <button type="button" class="action" id="log-window" hidden></button>
+  </div>
+  <p id="status" role="status"></p>
   <div id="turns"></div>
+  <div id="logs" hidden></div>
 </main>
 <script>
 // Everything shown here may come from a web page or the model, so it is only ever added as text.
@@ -63,6 +85,12 @@ const byId = id => document.getElementById(id);
 const open = new Set();
 let turns = [];
 let received = "";
+const PROBLEM_LEVELS = new Set(["WARNING", "ERROR", "CRITICAL"]);
+const KEPT_LOGS = 5000;
+const SHOWN_LOGS = 500;
+let logs = [];
+let logsStarted = "";
+let logWindow = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -124,6 +152,12 @@ function showTurn(turn) {
     body.append(element("div", "quiet", "沒有使用工具，或沒有記錄"));
   }
   section(body, turn.failed ? "失敗原因" : "助理回覆", turn.reply);
+  if (turn.time && turn.time >= logsStarted.slice(0, 19)) {
+    const button = element("button", "action", "看這段時間的系統 log");
+    button.type = "button";
+    button.addEventListener("click", () => showLogsOf(turn));
+    body.append(button);
+  }
   card.append(summary, body);
   return card;
 }
@@ -148,17 +182,83 @@ function listConversations() {
   }
 }
 
+function showLog(entry) {
+  const row = element("div", PROBLEM_LEVELS.has(entry.level) ? "log problem" : "log");
+  const time = element("span", "time", entry.time.slice(11));
+  time.title = entry.time;
+  row.append(time, element("span", PROBLEM_LEVELS.has(entry.level) ? "bad" : "quiet", entry.level),
+    element("span", "name quiet", entry.logger), element("pre", "", entry.message));
+  return row;
+}
+
+function showLogs() {
+  const words = byId("log-search").value.trim().toLowerCase();
+  const found = logs.filter(entry =>
+    (!byId("log-problems").checked || PROBLEM_LEVELS.has(entry.level))
+    && (!logWindow || (entry.time >= logWindow.from && entry.time <= logWindow.to))
+    && (!words || `${entry.level} ${entry.logger} ${entry.message}`.toLowerCase().includes(words)));
+  const shown = found.slice(-SHOWN_LOGS).reverse();
+  const summary = found.length > shown.length ? `符合 ${found.length} 筆，只列出最新 ${shown.length} 筆` : `${found.length} 筆，最新的在上面`;
+  byId("logs").replaceChildren(element("p", "quiet", `${summary}。只包含 ${logsStarted.slice(0, 19).replace("T", " ")} 啟動之後的紀錄。`), ...shown.map(showLog));
+  byId("log-window").hidden = !logWindow;
+  if (logWindow) byId("log-window").textContent = `只看 ${logWindow.from.slice(11, 19)} 到 ${logWindow.to.slice(11, 19)}　✕ 取消`;
+}
+
+function localTime(date) {
+  const two = number => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+}
+
+function showLogsOf(turn) {
+  // A turn is stored when it ends, and the time between its steps is not recorded, so look a little wider
+  const end = new Date(turn.time).getTime();
+  const seconds = turn.steps.reduce((sum, step) => sum + (step.seconds || 0), 0);
+  logWindow = { from: localTime(new Date(end - (seconds + 3) * 1000)), to: `${localTime(new Date(end + 3000))}.999` };
+  byId("log-problems").checked = false;
+  byId("log-search").value = "";
+  showTab("logs");
+}
+
+function showTab(name) {
+  for (const [tab, controls] of [["turns", "turn-controls"], ["logs", "log-controls"]]) {
+    byId(tab).hidden = byId(controls).hidden = tab !== name;
+    byId(`show-${tab}`).setAttribute("aria-pressed", tab === name);
+  }
+  if (name === "logs") showLogs();
+}
+
+async function read(path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.text();
+}
+
+async function refreshLogs() {
+  const last = logs.length ? logs[logs.length - 1].number : 0;
+  let update = JSON.parse(await read(`logs?after=${last}`));
+  const restarted = update.started !== logsStarted;
+  if (restarted) {
+    if (last) update = JSON.parse(await read("logs"));
+    logs = [];
+    logsStarted = update.started;
+    received = "";
+  }
+  if (!restarted && !update.logs.length) return;
+  logs = [...logs, ...update.logs].slice(-KEPT_LOGS);
+  if (!byId("logs").hidden) showLogs();
+}
+
 async function refresh() {
   try {
-    const response = await fetch("turns");
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const text = await response.text();
+    const text = await read("turns");
     if (text !== received) {
       received = text;
       turns = JSON.parse(text).turns;
       listConversations();
       show();
     }
+    // Last, so that the conversations are still updated when the log cannot be read
+    await refreshLogs();
     byId("status").textContent = `${new Date().toLocaleTimeString("zh-TW", { hour12: false })} 更新`;
   } catch (error) {
     byId("status").textContent = `讀不到資料，服務可能沒有啟動（${error.message}）`;
@@ -166,6 +266,11 @@ async function refresh() {
   setTimeout(refresh, REFRESH_MILLISECONDS);
 }
 
+byId("show-turns").addEventListener("click", () => showTab("turns"));
+byId("show-logs").addEventListener("click", () => showTab("logs"));
+byId("log-problems").addEventListener("change", showLogs);
+byId("log-search").addEventListener("input", showLogs);
+byId("log-window").addEventListener("click", () => { logWindow = null; showLogs(); });
 byId("problems").addEventListener("change", show);
 byId("conversation").addEventListener("change", show);
 refresh();
