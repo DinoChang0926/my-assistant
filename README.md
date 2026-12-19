@@ -131,8 +131,9 @@ curl -X POST http://localhost:8081/chat \
 |---|---|---|
 | `GET` | `/health` | 健康檢查 |
 | `POST` | `/chat` | 對話 |
-| `GET` | `/inspect` | 對話檢視頁 |
+| `GET` | `/inspect` | 檢視頁：對話與系統 log |
 | `GET` | `/turns` | 最近的對話與每一步的細節，`limit` 預設 100、最多 500 |
+| `GET` | `/logs` | 這次啟動後的系統 log，最多 5,000 筆；`after` 只取這個編號之後的 |
 | `GET` | `/skills` | 目前可用的工具，以及連不上的工具來源 |
 | `GET` | `/skills/{name}` | 單一工具的參數格式 |
 | `POST` | `/skills/reload` | 重新載入主程式內的工具模組 |
@@ -170,6 +171,12 @@ curl -X POST http://localhost:8081/chat \
 - 整輪失敗的對話，例如逾時或連不上模型
 
 勾選「只看有問題的」可以直接找到失敗的那幾則。頁面每 5 秒更新，只讀取資料，不會修改對話。同樣的內容也能從 `GET /turns` 取得 JSON。
+
+「系統 log」分頁顯示主程式這次啟動後最近 5,000 筆 log，可以只看警告和錯誤，或搜尋文字。在對話中按「看這段時間的系統 log」，會直接列出處理那則訊息時的 log。
+
+- 這些 log 保存在記憶體，重新啟動就會清空。更早的在 `storage/debug.log`。
+- 設定中的 Telegram Token 與模型 API 金鑰會遮蔽。
+- 工具伺服器是另一個行程，它的輸出和網頁存取紀錄只在終端機看得到：`docker compose logs`。
 
 ## 工具
 
