@@ -1,5 +1,0 @@
-Diagnosing tools...
-Traceback (most recent call last):
-  File "C:\Users\Dino\Documents\Repository\my-assistant\scripts\diagnose_tools.py", line 25, in main
-    from src.tools.static.create_tool import CreateToolTool
-ModuleNotFoundError: No module named 'src.tools.static.create_tool'

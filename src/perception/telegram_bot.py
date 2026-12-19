@@ -3,14 +3,22 @@ import asyncio
 import uuid
 import json
 import html
+import traceback
+from pathlib import Path
 from typing import Optional
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+from telegram.ext import (
+    Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
+    MessageHandler, TypeHandler, filters,
+)
 from src.config import settings
 from src.core.events import AgentEvent, InputSource
 from src.perception.gateway import UnifiedGateway
+from src.utils.json_store import locked, replace_file
 
 logger = logging.getLogger(__name__)
+
+_CREDENTIALS_SIZE_LIMIT = 100_000
 
 class TelegramBot:
     """
@@ -22,6 +30,7 @@ class TelegramBot:
         self.gateway = gateway
         self.app: Optional[Application] = None
         self.bot_token = settings.TELEGRAM_BOT_TOKEN
+        self.allowed_users = settings.telegram_allowed_users
 
     async def initialize(self):
         """Initialize the bot application."""
@@ -30,7 +39,11 @@ class TelegramBot:
         logger.info("Initializing Telegram Bot...")
         self.app = ApplicationBuilder().token(self.bot_token).build()
         
-        # Handlers
+        if not self.allowed_users:
+            logger.warning("TELEGRAM_ALLOWED_USER_IDS is empty, so the bot refuses everybody")
+
+        # Handlers. The lower group runs first and covers every kind of update.
+        self.app.add_handler(TypeHandler(Update, self.refuse_strangers), group=-1)
         self.app.add_handler(CommandHandler('start', self.handle_start))
         self.app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_message))
         self.app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
@@ -57,10 +70,27 @@ class TelegramBot:
             await self.app.stop()
             await self.app.shutdown()
 
+    async def refuse_strangers(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Stop every update that does not come from an allowed user."""
+        user = update.effective_user
+        if user and user.id in self.allowed_users:
+            return
+        logger.warning("Refused a Telegram update from user %s", user.id if user else "unknown")
+        if user and update.message:
+            # Any other exception than the one below would let the update through to the next group
+            try:
+                await update.message.reply_text(
+                    f"這個機器人只提供給指定的使用者。你的使用者編號是 {user.id}，"
+                    "如果你是擁有者，請把它填進 TELEGRAM_ALLOWED_USER_IDS 後重新啟動。"
+                )
+            except Exception as error:
+                logger.warning("Could not answer a refused user: %s", type(error).__name__)
+        raise ApplicationHandlerStop
+
     async def handle_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info(f"Command /start received from {update.effective_user.id}")
         await update.message.reply_text(
-            "您好！我是您的 AI 助理。您可以直接與我對話，我具備寫程式與自我進化的能力。"
+            "您好！我是您的 AI 助理。您可以直接與我對話，我可以搜尋網頁、管理行事曆與提醒，並記住重要的事。"
         )
 
     async def handle_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -75,7 +105,7 @@ class TelegramBot:
         callback_data = query.data
         session_id = f"telegram_{chat_id}"
         
-        logger.info(f"Received callback query from {chat_id}: {callback_data}")
+        logger.info("Received callback query from %s", chat_id)
         
         # Show which button was pressed by editing the original message
         original_text = query.message.text or ""
@@ -117,10 +147,10 @@ class TelegramBot:
             elif not response.tool_calls:
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text="⚠️ AI 模型處理按鈕後未回傳任何內容。如果持續卡頓請重試。"
+                    text="⚠️ AI 模型處理按鈕後未回傳任何內容。請再試一次。"
                 )
         except Exception as e:
-            logger.error(f"Error processing callback query: {e}")
+            logger.error("Error processing callback query: %s", type(e).__name__)
             try:
                 await context.bot.send_message(chat_id=chat_id, text=f"⚠️ 處理選項時發生錯誤：{str(e)[:200]}")
             except Exception as ex:
@@ -157,72 +187,33 @@ class TelegramBot:
             await context.bot.send_message(chat_id=chat_id, text=msg)
 
     async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle document uploads from Telegram."""
+        """Accept the Google client secret and nothing else, so uploads cannot replace other files in storage."""
         if not update.message or not update.message.document:
             return
-            
         chat_id = update.effective_chat.id
-        doc = update.message.document
-        file_name = doc.file_name
-        
-        logger.info(f"Received document from {chat_id}: {file_name}")
-        
-        # Ensure storage exists
-        import os
-        os.makedirs("storage", exist_ok=True)
-        
-        # Automatic mapping for Google Credentials
-        target_path = os.path.join("storage", file_name)
-        if file_name.startswith("client_secret") and file_name.endswith(".json"):
-            target_path = os.path.join("storage", "google_credentials.json")
-            await update.message.reply_text(f"📥 已收到憑證檔案，將自動儲存為 google_credentials.json。正在通知助理處理中...")
-        else:
-            await update.message.reply_text(f"📥 已收到檔案：{file_name}，已存入伺服器 storage 資料夾。")
-
+        document = update.message.document
+        logger.info("Received document from %s", chat_id)
         try:
-            # Download file
-            new_file = await context.bot.get_file(doc.file_id)
-            await new_file.download_to_drive(target_path)
-            logger.info(f"File saved to {target_path}")
-
-            # Notify Agent about the file
-            session_id = f"telegram_{chat_id}"
-            event = AgentEvent(
+            if (document.file_size or 0) > _CREDENTIALS_SIZE_LIMIT:
+                content = b""
+            else:
+                content = bytes(await (await document.get_file()).download_as_bytearray())
+            if not _is_google_client_secret(content):
+                await update.message.reply_text("目前只接受 Google 的 OAuth 用戶端憑證（client_secret JSON），這個檔案沒有儲存。")
+                return
+            await asyncio.to_thread(_save_google_credentials, content)
+            response = await self.gateway.process(AgentEvent(
                 event_id=str(uuid.uuid4()),
                 source=InputSource.TELEGRAM,
-                session_id=session_id,
-                content=f"系統通知：使用者剛剛上傳了一個檔案名為 '{file_name}'。如果是 Google 憑證，我已經將它存放在 'storage/google_credentials.json' 了。請檢查並繼續剛才的任務。"
-            )
-
-            async def send_status(msg: str):
-                await self._send_message_or_buttons(context, chat_id, msg)
-
-            try:
-                await context.bot.send_chat_action(chat_id=chat_id, action="typing")
-            except Exception as e:
-                logger.warning(f"Failed to send typing action: {e}")
-            response = await self.gateway.process(event, status_callback=send_status)
-            
-            # Guard against empty response
-            reply_content = response.content if response.content and response.content.strip() else None
-            if reply_content:
-                await self._send_message_or_buttons(context, chat_id, reply_content)
-            else:
-                await context.bot.send_message(chat_id=chat_id, text="✅ 檔案已成功處理，系統已記錄相關資訊。")
-
-        except Exception as e:
-            import traceback
-            err_detail = traceback.format_exc()
-            logger.error(f"Error handling document: {err_detail}")
-            try:
-                await update.message.reply_text(
-                    f"⚠️ 處理文件時發生錯誤：\n`{type(e).__name__}: {e}`\n\n請檢查日誌或告知我要如何處理。"
-                )
-            except Exception as ex:
-                logger.error(f"Could not send error message to telegram: {ex}")
+                session_id=f"telegram_{chat_id}",
+                content="系統通知：使用者上傳了 Google 憑證檔，已經存好。請繼續剛才的任務。",
+            ), status_callback=lambda message: self._send_message_or_buttons(context, chat_id, message))
+            await self._send_message_or_buttons(context, chat_id, response.content.strip() or "憑證檔已存好。")
+        except Exception as error:
+            logger.error("Error handling document: %s", type(error).__name__)
+            await update.message.reply_text(f"處理檔案時發生錯誤（{type(error).__name__}），請再試一次。")
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        logger.info(f"Raw Update received: {update}")
         if not update.message or not update.message.text:
             logger.info("Update contains no message or text.")
             return
@@ -233,7 +224,8 @@ class TelegramBot:
         # Map Telegram chat_id to Agent session_id
         session_id = f"telegram_{chat_id}"
         
-        logger.info(f"Received Telegram message from {chat_id}: {user_text}")
+        # The text may contain a password, so only its length is logged
+        logger.info("Received Telegram message from %s (%d characters)", chat_id, len(user_text))
         
         # Create Event
         event = AgentEvent(
@@ -257,7 +249,7 @@ class TelegramBot:
             
             response = await self.gateway.process(event, status_callback=send_status)
             
-            # Guard against empty response (e.g. SDK 400 error)
+            # Guard against empty response (nothing to send)
             reply_content = response.content if response.content and response.content.strip() else None
             if reply_content:
                 await self._send_message_or_buttons(context, chat_id, reply_content)
@@ -265,14 +257,14 @@ class TelegramBot:
                 # 只有在「沒有文字」且「沒有呼叫工具」的情況下，才視為真正的沒有回應
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text="⚠️ AI 模型沒有回傳任何內容（可能是請求內容過大或 API 限制）。\n"
-                    "如果這個問題持續出現，請點擊重啟或是告知我。"
+                    text="⚠️ AI 模型沒有回傳任何內容。\n"
+                    "請再試一次。"
                 )
             
         except Exception as e:
-            import traceback
-            err_detail = traceback.format_exc()
-            logger.error(f"Error processing Telegram message: {err_detail}")
+            # The message of the exception may quote what the user wrote, so only its type and origin are logged
+            origin = "".join(traceback.format_tb(e.__traceback__))
+            logger.error("Error processing Telegram message: %s\n%s", type(e).__name__, origin)
             # 主動回報錯誤細節，讓使用者與助理可以協作除錯
             short_err = html.escape(str(e)[:300])
             try:
@@ -284,3 +276,17 @@ class TelegramBot:
                 )
             except Exception as ex:
                 logger.error(f"Could not send error message to telegram: {ex}")
+
+
+def _is_google_client_secret(content: bytes) -> bool:
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and any(isinstance(data.get(kind), dict) for kind in ("installed", "web"))
+
+
+def _save_google_credentials(content: bytes) -> None:
+    path = Path(settings.SESSION_STORAGE_PATH) / "google_credentials.json"
+    with locked(path):
+        replace_file(path, content)

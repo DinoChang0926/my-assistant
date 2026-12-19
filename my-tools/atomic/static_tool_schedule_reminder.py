@@ -1,136 +1,151 @@
-import json
+import asyncio
 import os
-from typing import Optional
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-# Break reverse dependency on src.config — use environment variable directly
-STORAGE_PATH = os.environ.get("SESSION_STORAGE_PATH", "storage")
+from src.utils.json_store import read_json, update_json
 
-
-class ReminderSchedule(BaseModel):
-    type: str = Field(
-        default="",
-        description="排程類型: once, daily, weekly, yearly",
-    )
-    at: str = Field(
-        default="",
-        description="單次提醒的時間 (ISO format, e.g. 2026-02-23T09:00:00)",
-    )
-    time: str = Field(
-        default="", description="定時提醒時間 (HH:MM)"
-    )
-    weekday: int = Field(
-        default=-1,
-        description="每週提醒的星期 (0=週一, 6=週日)",
-    )
-    month: int = Field(
-        default=0,
-        description="每年提醒的月份 (1-12)，用於 yearly 類型",
-    )
-    day: int = Field(
-        default=0,
-        description="每年提醒的日期 (1-31)，用於 yearly 類型",
-    )
-    lead_days: int = Field(
-        default=0,
-        description="提前幾天提醒 (預設 0 = 當天)，用於 yearly 類型",
-    )
+REMINDER_PREFIX = "reminder_"
+# The scheduler can only deliver to Telegram chats. Group ids are negative.
+DELIVERABLE_SESSION = re.compile(r"telegram_-?\d+")
+DEFAULT_YEARLY_TIME = "09:00"
+NAME_LENGTH_LIMIT = 40
+# Any leap year, so that February 29 is accepted as a yearly date
+LEAP_YEAR = 2024
 
 
 async def schedule_reminder(
-    action: str,
-    name: str = "",
-    text: str = "",
-    schedule: str = "",
-    active: bool = True,
-    chat_id: str = "",
+    action: Annotated[
+        Literal["create", "list", "update", "delete", "toggle"],
+        Field(description="create 建立、list 列出、update 修改、toggle 暫時關閉或重新開啟、delete 永久刪除"),
+    ],
+    name: Annotated[str, Field(description="提醒的唯一名稱，例如 phone_bill。create 不填時以 text 當名稱；update、toggle、delete 必填，可先用 list 查")] = "",
+    text: Annotated[Optional[str], Field(description="提醒時要傳送的文字，create 必填")] = None,
+    schedule_type: Annotated[
+        Optional[Literal["once", "daily", "weekly", "yearly"]],
+        Field(description="once 單次（填 at）、daily 每天（填 time）、weekly 每週（填 weekday、time）、yearly 每年（填 month、day）。create 必填"),
+    ] = None,
+    at: Annotated[Optional[str], Field(description="單次提醒的當地日期時間，例如 2026-02-23T09:00")] = None,
+    time: Annotated[Optional[str], Field(description="24 小時制時間 HH:MM，例如 09:00")] = None,
+    weekday: Annotated[Optional[int], Field(description="星期，0 是週一，6 是週日")] = None,
+    month: Annotated[Optional[int], Field(description="月份 1-12")] = None,
+    day: Annotated[Optional[int], Field(description="日期 1-31")] = None,
+    lead_days: Annotated[int, Field(description="每年提醒要提前幾天", ge=0)] = 0,
+    active: Annotated[Optional[bool], Field(description="是否啟用。toggle 不填時切換成相反狀態")] = None,
+    chat_id: Annotated[Optional[str], Field(description="建立提醒的對話，由主程式填入")] = None,
 ) -> dict:
-    """
-    管理提醒事項 (CRUD)。支援建立、列出、修改、刪除與切換開關項目。
-    提醒條目會被存在 local_memory.json 並由背景系統自動掃描與出發 Telegram 通知。
-
-    :param action: 欲執行的操作類型: create, list, update, delete, toggle
-    :param name: 提醒條目的唯一名稱 (例如: daily_report)。系統會自動加上 'reminder_' 前綴。
-    :param text: 提醒時發送的內容文字。
-    :param schedule: 排程設定。yearly 類型支援結婚紀念日、節日等。
-    :param active: 是否啟用該提醒。
-    :param chat_id: 目標 Telegram Chat ID (若未提供則預設為當前使用者)。
-    """
-    memory_file = os.path.join(STORAGE_PATH, "local_memory.json")
-
-    # Load existing memory
-    memory = {}
-    if os.path.exists(memory_file):
-        try:
-            with open(memory_file, "r", encoding="utf-8") as f:
-                memory = json.load(f)
-        except Exception as e:
-            return {"error": f"Failed to read memory file: {e}"}
+    """管理提醒，時間到時由 Telegram 通知使用者。"""
+    memory_file = Path(os.environ.get("STORAGE_PATH", "storage")) / "local_memory.json"
 
     if action == "list":
-        reminders = {k: v for k, v in memory.items() if k.startswith("reminder_")}
-        return {"reminders": reminders}
+        memory = await asyncio.to_thread(read_json, memory_file, {})
+        return {"reminders": {key: value for key, value in memory.items() if key.startswith(REMINDER_PREFIX)}}
 
-    if not name:
-        return {"error": "Parameter 'name' is required for this action."}
-
-    key = f"reminder_{name.replace('reminder_', '')}"
-
+    text = (text or "").strip() or None
     if action == "create":
-        if key in memory:
-            return {"error": f"Reminder '{name}' already exists. Use 'update' instead."}
-        data = {
-            "text": text or "時間到了！",
-            "schedule": (
-                json.loads(schedule) if isinstance(schedule, str) and schedule else schedule
-            ),
-            "active": active if active is not None else True,
-            "chat_id": chat_id,
-            "last_triggered": None,
-        }
-        memory[key] = data
-        result_msg = f"Reminder '{name}' created successfully."
+        # Small models often leave the name out, and the user never sees it
+        name = name or (text or "")[:NAME_LENGTH_LIMIT]
+    key = REMINDER_PREFIX + name.removeprefix(REMINDER_PREFIX)
+    schedule = None
+    if schedule_type:
+        schedule = _build_schedule(schedule_type, at, time, weekday, month, day, lead_days)
+    elif any(value is not None for value in (at, time, weekday, month, day)):
+        raise ValueError("指定時間時必須一起填 schedule_type")
+    fields = {"text": text, "schedule": schedule, "active": active}
+    if action == "create":
+        if not DELIVERABLE_SESSION.fullmatch(chat_id or ""):
+            raise ValueError("提醒只能送到 Telegram，目前的對話不是 Telegram 對話")
+        fields["chat_id"] = chat_id
+    reminder = await asyncio.to_thread(_change, memory_file, action, key, fields)
+    return {"status": "success", "action": action, "name": key, "reminder": reminder}
 
-    elif action == "update":
-        if key not in memory:
-            return {"error": f"Reminder '{name}' not found."}
-        entry = memory[key]
-        if text is not None:
-            entry["text"] = text
-        if schedule:
-            entry["schedule"] = json.loads(schedule) if isinstance(schedule, str) else schedule
-        if active is not None:
-            entry["active"] = active
-        if chat_id is not None:
-            entry["chat_id"] = chat_id
-        result_msg = f"Reminder '{name}' updated successfully."
 
-    elif action == "delete":
-        if key in memory:
-            del memory[key]
-            result_msg = f"Reminder '{name}' deleted."
-        else:
-            return {"error": f"Reminder '{name}' not found."}
+def _change(memory_file: Path, action: str, key: str, fields: dict[str, Any]) -> dict:
+    """Apply one change to the stored reminders and return the reminder it was about."""
+    schedule, active = fields["schedule"], fields["active"]
+    with update_json(memory_file, {}) as memory:
+        if action == "create" and key in memory:
+            raise ValueError(f"提醒 {key} 已存在，請改用 update")
+        if action != "create" and key not in memory:
+            existing = [name.removeprefix(REMINDER_PREFIX) for name in memory if name.startswith(REMINDER_PREFIX)]
+            raise ValueError(f"找不到提醒 {key}，現有的提醒：{', '.join(existing) or '無'}")
+        if action == "create":
+            required = (("text", fields["text"]), ("schedule_type", schedule))
+            missing = [label for label, value in required if not value]
+            if missing:
+                raise ValueError(f"缺少 {', '.join(missing)}")
+            memory[key] = {**fields, "active": active is not False, "last_triggered": _handled_until(schedule)}
+        elif action == "update":
+            reminder = memory[key]
+            if schedule:
+                # The scheduler switches a one-time reminder off after sending it; a new time revives it
+                if reminder["schedule"].get("type") == "once" and reminder.get("last_triggered"):
+                    reminder["active"] = True
+                reminder["last_triggered"] = _handled_until(schedule)
+            reminder.update({field: value for field, value in fields.items() if value is not None})
+        elif action == "toggle":
+            memory[key]["active"] = active if active is not None else not memory[key].get("active", True)
+        return memory.pop(key) if action == "delete" else memory[key]
 
-    elif action == "toggle":
-        if key not in memory:
-            return {"error": f"Reminder '{name}' not found."}
-        is_active = (
-            active
-            if active is not None
-            else not memory[key].get("active", True)
-        )
-        memory[key]["active"] = is_active
-        result_msg = f"Reminder '{name}' is now {'enabled' if is_active else 'disabled'}."
 
-    else:
-        return {"error": f"Unknown action: {action}"}
+def _handled_until(schedule: dict[str, Any]) -> Optional[str]:
+    """A repeating reminder whose time has passed today starts with its next date, not right away."""
+    now = _now()
+    passed = schedule["type"] != "once" and schedule["time"] < now.strftime("%H:%M")
+    return now.isoformat() if passed else None
 
-    # Save back to disk
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _build_schedule(
+    schedule_type: str,
+    at: Optional[str],
+    time: Optional[str],
+    weekday: Optional[int],
+    month: Optional[int],
+    day: Optional[int],
+    lead_days: int,
+) -> dict[str, Any]:
+    """Return the schedule in the form the scheduler reads, or raise ValueError saying what to correct."""
+    if schedule_type == "once":
+        return {"type": "once", "at": _parse_future_time(at)}
+    if schedule_type == "yearly":
+        time = time or DEFAULT_YEARLY_TIME
+    schedule: dict[str, Any] = {"type": schedule_type, "time": _parse_clock_time(time)}
+    if schedule_type == "weekly":
+        if weekday is None or not 0 <= weekday <= 6:
+            raise ValueError("每週提醒的 weekday 必須是 0（週一）到 6（週日）")
+        schedule["weekday"] = weekday
+    if schedule_type == "yearly":
+        try:
+            datetime(LEAP_YEAR, month or 0, day or 0)
+        except ValueError:
+            raise ValueError("每年提醒需要有效的 month 與 day") from None
+        schedule.update(month=month, day=day, lead_days=lead_days)
+    return schedule
+
+
+def _parse_clock_time(value: Optional[str]) -> str:
     try:
-        with open(memory_file, "w", encoding="utf-8") as f:
-            json.dump(memory, f, ensure_ascii=False, indent=4)
-        return {"status": "success", "message": result_msg, "key": key}
-    except Exception as e:
-        return {"error": f"Failed to save memory: {e}"}
+        return datetime.strptime(value or "", "%H:%M").strftime("%H:%M")
+    except ValueError:
+        raise ValueError("time 必須是 HH:MM，例如 09:00") from None
+
+
+def _parse_future_time(value: Optional[str]) -> str:
+    try:
+        moment = datetime.fromisoformat(value or "")
+    except ValueError:
+        raise ValueError("at 必須是日期時間，例如 2026-02-23T09:00") from None
+    if moment.tzinfo:
+        # The scheduler compares with the local clock, which has no time zone
+        moment = moment.astimezone().replace(tzinfo=None)
+    if moment <= _now():
+        raise ValueError(f"at 的時間 {moment.isoformat()} 已經過去，現在是 {_now():%Y-%m-%dT%H:%M}")
+    return moment.isoformat()

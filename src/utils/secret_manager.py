@@ -1,9 +1,14 @@
-import os
 import json
 import logging
-import base64
-from typing import Optional
+import os
 from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Optional
+
+from cryptography.fernet import Fernet, InvalidToken
+from dotenv import dotenv_values
+
+from src.utils.json_store import locked, replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +29,11 @@ class EnvSecretStore(BaseSecretStore):
     """
     優先順序 1: 從環境變數讀取 (唯讀)
     這適用於 Docker 中從外部注入的安全變數。
-    格式預設為: {SERVICE}_{USERNAME} (並全轉大寫，如: SMTP_ALICE@EXAMPLE.COM)
+    格式為 CREDENTIAL_{SERVICE}_{USERNAME}（全部大寫，@ 與 . 可換成底線）。
+    固定前綴讓其他環境變數（例如機器人 Token）不會被當成憑證讀取。
     """
     def get_secret(self, service: str, username: str) -> Optional[str]:
-        env_key = f"{service}_{username}".upper()
+        env_key = f"CREDENTIAL_{service}_{username}".upper()
         # 由於 @ 等符號在 ENV 中可能不合法，也允許底線轉換的版本
         safe_env_key = env_key.replace("@", "_").replace(".", "_")
         return os.getenv(env_key) or os.getenv(safe_env_key)
@@ -82,103 +88,70 @@ class KeyringSecretStore(BaseSecretStore):
             # 可能本來就不存在
             return False
 
+class SecretStoreError(Exception):
+    """The credential file exists but cannot be used. It is left untouched."""
+
+
 class EncryptedFileSecretStore(BaseSecretStore):
     """
     優先順序 3: Docker 或無 Keyring 系統的 Fallback
     存在 `storage/.secrets.enc`，並使用 `SECRET_MASTER_KEY` 進行 Fernet 對稱加密
     """
-    def __init__(self, file_path: str = "storage/.secrets.enc"):
-        self.file_path = file_path
-        self._available = False
-        try:
-            from cryptography.fernet import Fernet
-            self.Fernet = Fernet
-            self._init_master_key()
-            self.fernet = self.Fernet(self.master_key.encode())
-            self._available = True
-            
-            # 確保檔案存在
-            if not os.path.exists(self.file_path):
-                # 確保目錄存在
-                os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
-                self._save_data({})
-        except ImportError:
-            logger.warning("cryptography module not installed. Encrypted file storage disabled.")
-        except Exception as e:
-            logger.error(f"Encrypted file storage failed to initialize: {e}")
+    def __init__(self, env_path: Path = Path(".env")):
+        self._env_path = env_path
 
-    def _init_master_key(self):
-        key = os.getenv("SECRET_MASTER_KEY")
-        if not key:
-            key = self.Fernet.generate_key().decode()
-            logger.warning("No SECRET_MASTER_KEY found in environment! Generated a new one.")
-            logger.warning("If running in Docker, your secrets WILL BE LOST across container rebuilds")
-            logger.warning("Recommend adding SECRET_MASTER_KEY to your .env file.")
-            self._append_key_to_env_file(key)
-        self.master_key = key
-
-    def _append_key_to_env_file(self, key: str):
-        try:
-            # Check if SECRET_MASTER_KEY already exists to prevent duplicates
-            env_path = ".env"
-            if os.path.exists(env_path):
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("SECRET_MASTER_KEY="):
-                            return
-            with open(env_path, "a") as f:
-                f.write(f"\n# Auto-generated. Keep this safe to retain your stored secrets.\nSECRET_MASTER_KEY={key}\n")
-        except Exception as e:
-            logger.error(f"Failed to auto-save SECRET_MASTER_KEY to .env: {e}")
-
-    def _load_data(self) -> dict:
-        try:
-            with open(self.file_path, "rb") as f:
-                encrypted_data = f.read()
-            if not encrypted_data:
-                return {}
-            decrypted_data = self.fernet.decrypt(encrypted_data).decode()
-            return json.loads(decrypted_data)
-        except Exception as e:
-            logger.error(f"Failed to load encrypted secret file: {e}")
-            return {}
-
-    def _save_data(self, data: dict):
-        try:
-            json_str = json.dumps(data)
-            encrypted_data = self.fernet.encrypt(json_str.encode())
-            with open(self.file_path, "wb") as f:
-                f.write(encrypted_data)
-        except Exception as e:
-            logger.error(f"Failed to save encrypted secret file: {e}")
+    @property
+    def _file(self) -> Path:
+        return Path(os.environ.get("STORAGE_PATH", "storage")) / ".secrets.enc"
 
     def get_secret(self, service: str, username: str) -> Optional[str]:
-        if not self._available:
-            return None
-        data = self._load_data()
-        return data.get(service, {}).get(username)
+        return self._load_data().get(service, {}).get(username)
 
     def set_secret(self, service: str, username: str, password: str) -> bool:
-        if not self._available:
-            return False
-        data = self._load_data()
-        if service not in data:
-            data[service] = {}
-        data[service][username] = password
-        self._save_data(data)
+        with locked(self._file):
+            data = self._load_data()
+            data.setdefault(service, {})[username] = password
+            self._save_data(data)
         return True
 
     def delete_secret(self, service: str, username: str) -> bool:
-        if not self._available:
-            return False
-        data = self._load_data()
-        if service in data and username in data[service]:
+        with locked(self._file):
+            data = self._load_data()
+            if username not in data.get(service, {}):
+                return False
             del data[service][username]
             if not data[service]:
                 del data[service]
             self._save_data(data)
-            return True
-        return False
+        return True
+
+    def _load_data(self) -> dict:
+        encrypted = self._file.read_bytes() if self._file.exists() else b""
+        if not encrypted:
+            return {}
+        key = self._find_master_key()
+        if not key:
+            raise SecretStoreError("憑證檔已存在，但沒有設定 SECRET_MASTER_KEY")
+        try:
+            return json.loads(Fernet(key).decrypt(encrypted))
+        except (InvalidToken, ValueError) as error:
+            raise SecretStoreError("憑證檔無法解密，SECRET_MASTER_KEY 可能和建立時不同") from error
+
+    def _save_data(self, data: dict) -> None:
+        key = self._find_master_key() or self._create_master_key()
+        replace_file(self._file, Fernet(key).encrypt(json.dumps(data).encode()))
+
+    def _find_master_key(self) -> Optional[str]:
+        # Only Settings reads .env by itself; this process may not have the key in its environment
+        return os.getenv("SECRET_MASTER_KEY") or dotenv_values(self._env_path).get("SECRET_MASTER_KEY")
+
+    def _create_master_key(self) -> str:
+        key = Fernet.generate_key().decode()
+        with open(self._env_path, "a", encoding="utf-8") as env_file:
+            env_file.write(f"\n# Auto-generated. Keep this safe to retain your stored secrets.\nSECRET_MASTER_KEY={key}\n")
+        logger.warning("Generated SECRET_MASTER_KEY in %s. In Docker, copy it to your own .env before rebuilding.", self._env_path)
+        return key
+
 
 class SecretManagerFacade:
     def __init__(self):
