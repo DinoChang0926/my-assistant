@@ -84,9 +84,9 @@ function showStep(step) {
   const isBad = isTool ? step.succeeded !== true : ["empty", "failed"].includes(step.outcome) || step.finish_reason === "length";
   const item = element("li", isBad ? "problem" : "");
   const line = element("div", "step");
-  line.append(element("strong", "", isTool ? `工具 ${step.name}` : "模型"));
+  line.append(element("strong", "", isTool ? `工具 ${step.name}` : step.correction ? "模型（被要求改正）" : "模型"));
   const outcome = isTool
-    ? (step.succeeded === true ? "成功" : step.succeeded === false ? "失敗" : "執行到一半就中斷")
+    ? (step.rejected ? "參數不符，沒有執行" : step.succeeded === true ? "成功" : step.succeeded === false ? "失敗" : "執行到一半就中斷")
     : OUTCOMES[step.outcome] + (step.finish_reason === "length" ? "，超過長度被截斷" : "");
   line.append(element("span", isBad ? "bad" : "good", outcome));
   const numbers = [];

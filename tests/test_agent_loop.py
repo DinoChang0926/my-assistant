@@ -41,15 +41,16 @@ async def test_tool_result_is_given_back_to_the_model():
     ],
 )
 async def test_a_failing_call_is_explained_to_the_model(reply, expected):
-    model = ScriptedChatModel(reply, says("sorry"))
+    model = ScriptedChatModel(reply, says("sorry"), says("sorry"))
     record = TurnRecord()
     await run(model, FakeToolSource(lookup="ok", broken=RuntimeError("boom")), record=record)
     assert expected in model.requests[1]["messages"][-1]["content"]
-    assert record.executed[0]["succeeded"] is False
+    [step] = [step for step in record.steps if step["kind"] == "tool"]
+    assert step["succeeded"] is False
 
 
 async def test_malformed_arguments_are_not_replayed_to_the_server():
-    model = ScriptedChatModel(calls("lookup", raw="{not json"), says("sorry"))
+    model = ScriptedChatModel(calls("lookup", raw="{not json"), says("sorry"), says("sorry"))
     await run(model, FakeToolSource(lookup="ok"))
     assert model.requests[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == "{}"
 
@@ -88,3 +89,70 @@ async def test_step_limit_forces_an_answer_without_tools():
 
 async def test_cut_off_answer_is_marked():
     assert "已截斷" in (await run(ScriptedChatModel(says("long", finish_reason="length"))))
+
+
+class TestCorrection:
+    """A call with wrong arguments is refused before the tool runs, and the model has to correct it."""
+
+    SCHEMA = {
+        "type": "object",
+        "properties": {"options": {"type": "array", "items": {"type": "string"}}},
+        "required": ["options"],
+    }
+    WRONG = {"options": [{"text": "飯"}]}
+    RIGHT = {"options": ["飯"]}
+
+    def source(self, **results):
+        return FakeToolSource(schemas={"choose": self.SCHEMA}, choose="ok", **results)
+
+    async def test_the_model_is_told_what_is_wrong_and_the_tool_does_not_run(self):
+        source, record = self.source(), TurnRecord()
+        model = ScriptedChatModel(calls("choose", self.WRONG), calls("choose", self.RIGHT), says("done"))
+        assert await run(model, source, record=record) == "done"
+        assert source.received == [("choose", self.RIGHT)]
+        told = model.requests[1]["messages"][-1]["content"]
+        assert "options[0]" in told and '{"options": ["文字"]}' in told
+        assert [step.get("rejected") for step in record.steps if step["kind"] == "tool"] == [True, None]
+
+    async def test_a_model_that_gives_up_is_asked_to_correct_the_call(self):
+        source, record = self.source(), TurnRecord()
+        model = ScriptedChatModel(
+            calls("choose", self.WRONG), says("抱歉，有技術問題"), calls("choose", self.RIGHT), says("done")
+        )
+        assert await run(model, source, record=record) == "done"
+        assert source.received == [("choose", self.RIGHT)]
+        assert "options[0]" in model.requests[2]["messages"][-1]["content"]
+        assert [step.get("correction") for step in record.steps if step["kind"] == "model"] == [None, None, True, None]
+        # Neither the request to correct nor the withdrawn answer become history
+        assert "技術問題" not in str(record.messages) and "系統提示" not in str(record.messages)
+
+    async def test_the_model_may_ask_the_user_for_what_is_missing(self):
+        model = ScriptedChatModel(calls("choose"), says("缺少資訊"), says("有哪些選項？"))
+        assert await run(model, self.source()) == "有哪些選項？"
+
+    async def test_the_user_learns_the_reason_if_the_model_still_gives_up(self):
+        model = ScriptedChatModel(calls("choose"), says("有問題"), says("抱歉，有技術問題"))
+        assert "choose 沒有執行：參數 缺少 options" in await run(model, self.source())
+
+    async def test_it_stops_after_three_rejected_rounds(self):
+        source = self.source()
+        model = ScriptedChatModel(*[calls("choose", self.WRONG)] * 3, says("沒有完成"))
+        assert "options[0]" in await run(model, source)
+        assert source.received == []
+        assert model.requests[-1]["tools"] == []
+
+    async def test_empty_replies_after_a_rejected_call_still_give_the_reason(self):
+        model = ScriptedChatModel(*[calls("choose")] * 3, says(""), says(""))
+        assert await run(model, self.source()) == "沒有完成。\n\n（choose 沒有執行：參數 缺少 options）"
+
+    async def test_a_rejected_call_does_not_count_as_executed(self):
+        record = TurnRecord()
+        await run(ScriptedChatModel(calls("choose"), says("?"), says("?")), self.source(), record=record)
+        assert record.executed == []
+
+    async def test_a_tool_that_ran_and_failed_is_not_repeated(self):
+        """It may have done part of its work, for example created an event."""
+        source = self.source(create=RuntimeError("timeout"))
+        model = ScriptedChatModel(calls("create"), says("行程沒有建立成功"))
+        assert await run(model, source) == "行程沒有建立成功"
+        assert len(source.received) == 1
