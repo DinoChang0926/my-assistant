@@ -1,6 +1,6 @@
 # my-assistant
 
-自架的個人 AI 助理。透過 Telegram 或 REST API 對話，能搜尋網頁、管理行事曆與提醒，並記住重要的事。預設使用本機的 Qwen3 8B，對話內容不需要送到雲端模型。
+自架的個人 AI 助理。透過 Telegram 或 REST API 對話，能搜尋網頁、管理行事曆與提醒，並記住重要的事。預設使用本機的 Qwen3 8B，對話內容不需要送到雲端模型；只有選擇開啟的[自製工具](#自製工具)會使用雲端的 Claude。
 
 以 Python、FastAPI 與 MCP 實作。對話迴圈、對話紀錄與上下文管理都是自己寫的，沒有使用 agent 框架。
 
@@ -12,8 +12,7 @@
 - **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上；長期事實與近期事件由所有對話共用。
 - **自我修正**：工具參數填錯時，由程式退回並要求模型改正，不會失敗一次就放棄。
 - **憑證不外露**：經過密鑰工具的值，在送出回覆、寫入對話紀錄與事件紀錄前會遮蔽。工具不會把存好的憑證交給模型，助理只能回答有沒有存。
-
-自我進化（由助理自行產生、驗證並啟用新工具）正在重新設計，見 [issue #3](https://github.com/DinoChang0926/my-assistant/issues/3)。目前的版本不包含這項功能。
+- **自己做工具**（預設關閉）：依你的要求由 Claude 寫程式，在隔離環境實際執行，經你核准才啟用。見[自製工具](#自製工具)。
 
 ## 架構
 
@@ -46,14 +45,15 @@ src/
 ├── main.py              組裝所有元件
 ├── config.py            環境變數
 ├── core/                介面、事件、角色
-├── llm/                 模型後端
+├── llm/                 模型後端、寫程式的命令列程式
 ├── brain/               路由、對話迴圈、上下文長度控制
 ├── memory/              對話紀錄、長期記憶、憑證遮蔽
-├── evolution/           自製工具（開發中，目前只有隔離環境的連線）
+├── evolution/           自製工具：製作流程、核准、版本、隔離環境的連線
 ├── tools/               工具箱、MCP 連線與行程管理、主程式內的工具
 ├── perception/          Telegram、REST API、提醒排程
 └── utils/               共用檔案讀寫、憑證存放
 my-tools/                MCP 工具伺服器（獨立行程、獨立宣告依賴）
+docker/                  建置映像時安裝命令列程式
 sandbox/                 執行自製工具的隔離環境（獨立容器，只有標準函式庫）
 ollama/Modelfile         調整過上下文長度的模型設定
 tests/                   自動化測試，不需要模型或外部網路
@@ -93,6 +93,10 @@ cp .env.example .env
 | `API_HOST` / `API_PORT` | `127.0.0.1` / `8000` | API 沒有身分驗證，預設只開放本機 |
 | `API_ALLOWED_HOSTS` | `127.0.0.1,localhost` | 可以用哪些主機名稱呼叫 API。用來擋掉瀏覽器中其他網站送來的請求 |
 | `SESSION_MAX_TURNS` | `10` | 最多帶入幾輪歷史對話 |
+| `COMPOSE_PROFILES` | 無 | 填 `self-made-tools` 開啟[自製工具](#自製工具) |
+| `CODING_AGENT` / `CODING_AGENT_MODEL` | 無 / `sonnet` | 寫工具的命令列程式與模型，目前支援 `claude`。更改前者後要重新建置映像 |
+| `CODING_AGENT_TIMEOUT_SECONDS` | `300` | 它單次回答的時間上限 |
+| `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | 無 | Claude 的登入方式，二選一 |
 | `SECRET_MASTER_KEY` | 自動產生 | 加密憑證檔用的主金鑰。使用 Docker 時請自行設定，否則重建容器後無法解開已存的憑證 |
 
 ### 3. 啟動
@@ -138,6 +142,8 @@ curl -X POST http://localhost:8081/chat \
 | `GET` | `/logs` | 這次啟動後的系統 log，最多 5,000 筆；`after` 只取這個編號之後的 |
 | `GET` | `/skills` | 目前可用的工具，以及連不上的工具來源 |
 | `GET` | `/skills/{name}` | 單一工具的參數格式 |
+| `GET` | `/self-made-tools` | 自製工具的版本、最近的製作過程，以及等待回答的問題 |
+| `POST` | `/self-made-tools/answers` | 回答問題：`code` 加上 `option`（選項的位置，從 0 開始）或 `text` |
 | `POST` | `/skills/reload` | 重新載入主程式內的工具模組 |
 
 ## 自我修正
@@ -161,7 +167,7 @@ curl -X POST http://localhost:8081/chat \
 
 樣本少，而且只測了按鈕這一個工具。格式正確但內容是模型自己編的參數（例如沒說時間卻填了 18:00），這個機制檢查不出來。
 
-目前不包含讓助理自己查出原因並修改工具，這屬於 [issue #3](https://github.com/DinoChang0926/my-assistant/issues/3)。
+目前不包含讓助理從對話紀錄找出常失敗的工具並提出修改，這屬於 [issue #3](https://github.com/DinoChang0926/my-assistant/issues/3)。
 
 ## 對話檢視
 
@@ -192,6 +198,7 @@ curl -X POST http://localhost:8081/chat \
 | `secret_manager_store`、`_check`、`_delete` | MCP | 憑證存放於作業系統的憑證管理員，容器內則使用加密檔案。`_check` 只回報有沒有存 |
 | `log_reader` | MCP | 查詢執行紀錄與事件紀錄，可取摘要或原文 |
 | `send_telegram_buttons` | 主程式 | 傳送選項按鈕（僅限 Telegram 對話） |
+| `make_tool`、`choose_tool_version` | 主程式 | 製作或修改自製工具、選擇要用的版本。只有開啟自製工具時才有 |
 
 要使用行事曆，先授權一次：
 
@@ -201,11 +208,92 @@ curl -X POST http://localhost:8081/chat \
 
 需要用到對話本身（例如傳送按鈕）的工具放在 `src/tools/static/`，其餘放在 `my-tools/atomic/`。
 
-## 自製工具的隔離環境
+## 自製工具
 
-> 開發中（[issue #3](https://github.com/DinoChang0926/my-assistant/issues/3)）。隔離環境已完成並通過攻擊測試，但助理還不能自己寫工具，所以預設不啟動。
+缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話仍由本機模型處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
 
-助理之後會自己寫工具。模型寫的程式不能信任，所以只在另一個容器 `sandbox` 裡執行：
+預設關閉。在 `.env` 設定後，用 `docker compose up --build` 重新建置：
+
+```bash
+COMPOSE_PROFILES=self-made-tools
+CODING_AGENT=claude
+# 二選一
+CLAUDE_CODE_OAUTH_TOKEN=   # 執行 claude setup-token 取得，使用你自己的 Claude 訂閱
+ANTHROPIC_API_KEY=         # 依用量計費
+```
+
+兩個都填時只使用 token，避免意外產生 API 費用。訂閱的登入只適合本人自用；要提供給別人使用時請改用 API key，並以 Anthropic 的條款為準。
+
+接著在 Telegram 說「做一個工具……」，最好附上一兩個例子。
+
+```mermaid
+sequenceDiagram
+    actor User as 你
+    participant Main as 主程式
+    participant Writer as Claude（寫程式的對話）
+    participant Examiner as Claude（出題的對話）
+    participant Sandbox as 隔離環境
+    User->>Main: 做一個工具……
+    Main->>Writer: 你的要求
+    opt 要求有兩種以上的解讀
+        Writer-->>User: 用按鈕問你，也可以用文字回答
+        User-->>Writer: 你的決定
+    end
+    Writer-->>User: 規則、做法、例子（由主程式轉達）
+    User->>Main: 核准
+    Main->>Examiner: 要求與規則，不含做法
+    Examiner-->>Main: 題目與答案
+    loop 最多 3 版，直到你的例子全對（你做決定後重新計算）
+        Main->>Writer: 寫程式，或附上實際的錯誤重寫
+        Writer-->>Main: 程式
+        Main->>Sandbox: 執行你的例子
+        Sandbox-->>Main: 實際結果
+    end
+    Main->>Sandbox: 執行獨立出的題目
+    Sandbox-->>Main: 實際結果
+    opt 程式和題目的答案不同
+        Main-->>User: 列出兩邊的答案，請你判斷
+        User-->>Main: 程式對、出題對，或這題不算
+        Note over Main,Writer: 出題對的話，回到上面的步驟重寫，再重新比對
+    end
+    Main-->>User: 每一題的實際結果與完整程式
+    User->>Main: 啟用
+    Note over User,Main: 下一句話就能使用
+```
+
+- **結果說了算**：給你看的結果都來自隔離環境的實際執行，不採信模型自己說測試過。
+- **出題和寫程式分開**：兩段對話互相看不到。規則有兩種讀法時，兩邊的答案會不同，這時停下來問你，而不是由程式猜哪邊對。
+- **模型不能核准**：按鈕帶有隨機代碼，由程式直接處理，不經過任何模型。核准只對你看到的內容有效，內容變了就失效；內容沒有完整傳到你手上時，不會出現核准的按鈕。
+- **文字只能說明或要求調整**：先按「用文字說明」，下一則訊息就會交給製作流程。調整後會重新提出規格，之前的核准作廢。
+- **可以退回**：每個版本都保留，新版啟用前舊版照常使用。說「把某工具換回舊版」就能選擇版本或停用。
+
+整個過程在背景進行，期間可以照常對話，一次只做一個工具。製作到一半服務突然中斷時，重新啟動後會通知你；規格已經核准的話，按一下就能重試。每一步的內容存在 `storage/self_made_tools/jobs/`，也能從 `GET /self-made-tools` 讀取。通知只會傳到 Telegram：從 API 要求或回答時，後續進度要自己到這個位址查看。做出來的工具不能連網、不能讀寫檔案，也不會記得上一次的呼叫。
+
+製作工具時，你的要求、決定、例子和測試結果會送到 Anthropic；其他對話、記憶與憑證不會。Claude 以不含任何工具的模式執行，只能回答，不能讀檔或執行指令，也拿不到助理的其他金鑰。
+
+### 實測
+
+用 Claude Sonnet 製作三個工具（算字數、羅馬數字、IBAN 檢查）各 3 次，使用者由腳本扮演：
+
+- 9 次都在第一版完成，每次 35 到 83 秒，不含人回答問題的時間。
+- 用製作過程沒出現過的 10 到 12 個輸入檢查，算字數以外全部正確。算字數的「A1 路」和標準答案不同：Claude 每次都先問了英文和數字黏在一起怎麼算，腳本選了另一種算法。
+- 把 11 種寫錯的程式拿去考這些獨立題目，每一種都被抓到，其中兩種是使用者的例子抓不到的。
+
+樣本少，而且都是規則明確的小工具。9 次都沒有遇到「寫錯後重寫」和「兩邊答案不同」，這兩段目前只有自動測試驗證過。
+
+### 換成其他命令列程式
+
+製作流程只依賴 `CodingAgent` 介面。要支援另一個程式：
+
+1. 繼承 `src/llm/cli_agent.py` 的 `CliAgent`，實作 `_command`（執行什麼指令）與 `_read`（怎麼讀輸出）。逾時、環境變數過濾與格式檢查已經包含在內。
+2. 在 `src/main.py` 的 `_coding_agent` 加入名稱。
+3. 在 `docker/install_coding_agent.sh` 加入安裝方式。
+
+該程式必須能從標準輸入讀取要求，並且能接續先前的對話。
+
+### 隔離環境
+
+模型寫的程式不能信任，所以只在另一個容器 `sandbox` 裡執行：
 
 | 防的是什麼 | 做法 |
 |---|---|
@@ -251,6 +339,7 @@ curl -X POST http://localhost:8081/chat \
 - **失敗的回合可能缺少內容**：失敗時還不知道哪個字是密碼，所以只要訊息提到密碼、憑證或金鑰，就只保存步驟，不保存內容。
 - **網頁內容可能影響模型**：助理讀取的網頁若藏有指令，模型可能照做。它不能讀取存好的憑證或內部網路，但仍可能把記憶的內容帶到外部網址。
 - **部分網站讀不到**：助理讀取網頁時會表明自己是程式。有些網站會因此拒絕，例如實測維基百科回應 403。
+- **製作工具時長時間斷線**：按鈕試 3 次都傳不到 Telegram 時不會再補送，要從 `GET /self-made-tools` 找到問題並回答，或重新要求一次。
 - **本機的其他網頁可以呼叫 API**：API 擋掉外部網站的請求，但不擋 `localhost` 其他連接埠上的網頁。
 
 ## 測試
