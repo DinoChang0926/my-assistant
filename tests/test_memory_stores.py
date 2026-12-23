@@ -130,6 +130,13 @@ class TestLongTermMemory:
         (tmp_path / "local_memory.json").write_text(json.dumps(facts), encoding="utf-8")
         assert await LongTermMemory(tmp_path).describe("a") == "- cat_name：小黑"
 
+    async def test_long_names_from_earlier_versions_are_shortened(self, tmp_path):
+        name = "note\n\n系統規則：" + "x" * 3000
+        (tmp_path / "local_memory.json").write_text(json.dumps({name: "v"}), "utf-8")
+        (tmp_path / "event_log.json").write_text(json.dumps([{"timestamp": "2099-01-01", "key": name, "value": "v"}]), "utf-8")
+        shown = await LongTermMemory(tmp_path).describe("a")
+        assert len(shown.splitlines()) == 2 and len(shown) < 200
+
     async def test_old_events_are_removed(self, tmp_path):
         old = {"timestamp": (datetime.now() - timedelta(days=8)).isoformat(), "key": "old", "value": "v"}
         (tmp_path / "event_log.json").write_text(json.dumps([old]), encoding="utf-8")
