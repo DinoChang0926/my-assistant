@@ -1,6 +1,9 @@
 services:
   agent-core:
-    build: .
+    build:
+      context: .
+      args:
+        CODING_AGENT: ${CODING_AGENT:-}
     env_file: .env
     # Host networking (Linux, including Docker inside WSL) lets the container reach an Ollama
     # that listens on 127.0.0.1, without exposing Ollama to other machines.

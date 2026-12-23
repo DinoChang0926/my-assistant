@@ -1,0 +1,87 @@
+"""The tools the assistant made itself, and the two tools to make and choose them."""
+import asyncio
+import logging
+from typing import Any, Optional
+
+from jsonschema import Draft202012Validator
+
+from src.core.interfaces import InvalidToolArguments, ToolContext, ToolSource, ToolSpec
+from src.evolution.sandbox import Sandbox
+from src.evolution.store import ToolStore
+from src.evolution.workshop import CHOOSE_TOOL_VERSION, MAKE_TOOL, SEEN_THROUGH_API, Workshop
+
+logger = logging.getLogger(__name__)
+
+_MAKE = ToolSpec(
+    MAKE_TOOL,
+    "製作或修改一個自製工具。只適合計算或處理文字，不能連網或讀寫檔案。"
+    "使用者明確要求做工具或修改自製工具時使用；只是缺少功能時，先問他要不要做。需要幾分鐘，過程中會直接詢問使用者。",
+    {
+        "type": "object",
+        "properties": {
+            "request": {
+                "type": "string",
+                "description": "照抄使用者說的要求、規則和例子，不要自己補充或解釋，例如「計算字數，中文一個字算一個，英文一個單字算一個」。修改時寫出工具名稱",
+            }
+        },
+        "required": ["request"],
+    },
+    "self_made",
+)
+_CHOOSE = ToolSpec(
+    CHOOSE_TOOL_VERSION,
+    "讓使用者選擇自製工具要使用哪一個核准過的版本，或停用它。使用者想退回舊版或停用自製工具時使用。",
+    {
+        "type": "object",
+        "properties": {"name": {"type": "string", "description": "自製工具的名稱，例如 count_words"}},
+        "required": ["name"],
+    },
+    "self_made",
+)
+
+
+class SelfMadeToolError(Exception):
+    """A self-made tool failed in the sandbox."""
+
+
+class SelfMadeToolSource(ToolSource):
+    label = "self_made"
+
+    def __init__(self, store: ToolStore, sandbox: Sandbox, workshop: Workshop):
+        self._store = store
+        self._sandbox = sandbox
+        self._workshop = workshop
+        self._tools: dict[str, dict] = {}
+
+    async def list_specs(self, context: Optional[ToolContext]) -> list[ToolSpec]:
+        try:
+            tools = await asyncio.to_thread(self._store.enabled_tools)
+        except (OSError, ValueError) as error:
+            # Not reported as unavailable: the model is told then that memory, search and calendar are down
+            logger.error("[Workshop] The self-made tools cannot be read: %s", type(error).__name__)
+            tools = []
+        self._tools = {tool["name"]: tool for tool in tools}
+        return [
+            _MAKE, _CHOOSE,
+            *(ToolSpec(tool["name"], f"{tool['description']}回傳：{tool['returns']}", tool["parameters"], "self_made") for tool in tools),
+        ]
+
+    async def call(self, name: str, arguments: dict, context: ToolContext) -> Any:
+        if name == _MAKE.name:
+            request = arguments["request"]
+            if not isinstance(request, str) or not request.strip():
+                raise InvalidToolArguments("request 不能是空的")
+            self._workshop.start(request, context)
+            if context.status_callback is None:
+                return f"已經開始製作，還沒有做好。{SEEN_THROUGH_API}"
+            return "已經開始製作，還沒有做好，使用者現在不需要做任何事。只要回覆他：「開始準備了，有問題要問或規格準備好時，會直接傳給你。」"
+        if name == _CHOOSE.name:
+            return await self._workshop.ask_version(arguments["name"], context)
+        tool = self._tools[name]
+        # Other tools convert "5" to a number themselves. These programs were only tested with the right types
+        if not Draft202012Validator(tool["parameters"]).is_valid(arguments):
+            raise InvalidToolArguments("欄位名稱與型別必須和說明完全相同，文字不能代替數字")
+        run = await self._sandbox.run(tool["source"], arguments)
+        if run.error is not None:
+            raise SelfMadeToolError(run.error)
+        return {"result": run.result}

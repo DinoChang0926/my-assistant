@@ -5,7 +5,7 @@ import json
 import html
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -13,12 +13,16 @@ from telegram.ext import (
 )
 from src.config import settings
 from src.core.events import AgentEvent, InputSource
+from src.core.interfaces import StatusCallback
+from src.evolution.workshop import Workshop
 from src.perception.gateway import UnifiedGateway
 from src.utils.json_store import locked, replace_file
 
 logger = logging.getLogger(__name__)
 
 _CREDENTIALS_SIZE_LIMIT = 100_000
+# Buttons that start with this are handled by the program and never reach the model
+_ANSWER_PREFIX = "answer"
 
 
 def _pressed_label(query: CallbackQuery) -> Optional[str]:
@@ -37,8 +41,9 @@ class TelegramBot:
     Connects Telegram updates to the UnifiedGateway.
     """
     
-    def __init__(self, gateway: UnifiedGateway):
+    def __init__(self, gateway: UnifiedGateway, workshop: Optional[Workshop] = None):
         self.gateway = gateway
+        self.workshop = workshop
         self.app: Optional[Application] = None
         self.bot_token = settings.TELEGRAM_BOT_TOKEN
         self.allowed_users = settings.telegram_allowed_users
@@ -81,6 +86,13 @@ class TelegramBot:
             await self.app.stop()
             await self.app.shutdown()
 
+    def notifier(self, session_id: str) -> Optional[StatusCallback]:
+        """To write to the chat of a conversation without an update from it. None for other conversations."""
+        chat_id = session_id.removeprefix("telegram_")
+        if chat_id == session_id or not chat_id.lstrip("-").isdigit():
+            return None
+        return lambda message: self._send_message_or_buttons(self.app, int(chat_id), message)
+
     async def refuse_strangers(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Stop every update that does not come from an allowed user."""
         user = update.effective_user
@@ -113,6 +125,9 @@ class TelegramBot:
             logger.warning(f"Failed to answer callback query (could be a timeout): {e}")
 
         chat_id = update.effective_chat.id
+        if (query.data or "").startswith(f"{_ANSWER_PREFIX}:"):
+            await self._answer_workshop(query, context, chat_id)
+            return
         choice = _pressed_label(query)
         session_id = f"telegram_{chat_id}"
         
@@ -166,14 +181,34 @@ class TelegramBot:
             except Exception as ex:
                 logger.error(f"Could not send error message to telegram: {ex}")
 
+    async def _answer_workshop(self, query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+        """An approval. The code in the button decides what it is about, not the text of the message."""
+        _, code, option = query.data.split(":")
+        text = await self._ask_workshop(
+            lambda workshop, notify: workshop.answer(code, int(option), f"telegram_{chat_id}", notify), context, chat_id)
+        label = _pressed_label(query)
+        await context.bot.send_message(chat_id=chat_id, text=f"「{label}」：{text}" if label else text)
+
+    async def _ask_workshop(
+        self, request: Callable[[Workshop, StatusCallback], Awaitable[Optional[str]]], context: ContextTypes.DEFAULT_TYPE, chat_id: int
+    ) -> Optional[str]:
+        if self.workshop is None:
+            return "自製工具的功能目前沒有開啟。"
+        try:
+            return await request(self.workshop, lambda message: self._send_message_or_buttons(context, chat_id, message))
+        except Exception as error:
+            logger.error("Error handling an answer: %s", type(error).__name__)
+            return f"⚠️ 處理這個回答時發生錯誤（{type(error).__name__}）。"
+
     async def _send_message_or_buttons(self, context, chat_id: int, msg: str):
         """智慧傳送：偵測是否為按鈕 payload，若是則傳送 Inline Keyboard；否則傳送普通訊息。"""
         msg_strip = msg.strip()
         if msg_strip.startswith('{') and '"__type": "inline_keyboard"' in msg_strip:
             payload = json.loads(msg_strip)
             # Labels can exceed Telegram's 64 byte limit for callback data, so each button carries its number
+            prefix = f"{_ANSWER_PREFIX}:{payload['code']}:" if "code" in payload else ""
             keyboard = [
-                [InlineKeyboardButton(text=label, callback_data=str(number))]
+                [InlineKeyboardButton(text=label, callback_data=f"{prefix}{number}")]
                 for number, label in enumerate(payload["options"])
             ]
             await context.bot.send_message(
@@ -226,6 +261,13 @@ class TelegramBot:
         # The text may contain a password, so only its length is logged
         logger.info("Received Telegram message from %s (%d characters)", chat_id, len(user_text))
         
+        if self.workshop is not None:
+            # The user announced this message as an answer, so no model has to guess what it belongs to
+            answer = await self._ask_workshop(lambda workshop, notify: workshop.hear(user_text, session_id, notify), context, chat_id)
+            if answer is not None:
+                await context.bot.send_message(chat_id=chat_id, text=answer)
+                return
+
         # Create Event
         event = AgentEvent(
             event_id=str(uuid.uuid4()),

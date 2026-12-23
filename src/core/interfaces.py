@@ -65,6 +65,28 @@ class ChatModel(ABC):
         """Release connections. Backends without any keep this default."""
 
 
+# --- Coding agent ---------------------------------------------------------
+
+@dataclass(frozen=True)
+class AgentAnswer:
+    content: dict
+    """Fits the schema that was asked for."""
+    conversation: str
+    """Pass it to the next request to continue. It means nothing to any other agent."""
+
+
+class CodingAgentError(Exception):
+    """The agent gave no usable answer. The message can be shown to the user."""
+
+
+class CodingAgent(ABC):
+    """A stronger model that writes programs. It remembers the conversation itself, unlike a ChatModel."""
+
+    @abstractmethod
+    async def ask(self, prompt: str, answer_schema: dict, conversation: Optional[str] = None) -> AgentAnswer:
+        """Begin a conversation or continue one. Raises CodingAgentError."""
+
+
 # --- Tools ----------------------------------------------------------------
 
 @dataclass(frozen=True)
