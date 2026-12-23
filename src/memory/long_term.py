@@ -14,6 +14,7 @@ from src.utils.json_store import read_json, update_json
 logger = logging.getLogger(__name__)
 
 _FACTS_SHOWN = 10
+_KEY_CHARACTERS = 60
 _FACT_CHARACTERS = 60
 _EVENTS_SHOWN = 2
 _EVENT_CHARACTERS = 80
@@ -64,7 +65,7 @@ class LongTermMemory:
         facts = {key: value for key, value in self._read_for_prompt(self._facts_file, {}).items()
                  if not key.startswith(_REMINDER_PREFIX)}
         for key, value in list(facts.items())[-_FACTS_SHOWN:]:
-            lines.append(f"- {key}：{_clip(str(value), _FACT_CHARACTERS)}")
+            lines.append(f"- {_clip(str(key), _KEY_CHARACTERS)}：{_clip(str(value), _FACT_CHARACTERS)}")
         if len(facts) > _FACTS_SHOWN:
             lines.append(f"- 另有 {len(facts) - _FACTS_SHOWN} 筆較早的記憶，可用 local_memory 的 list 查詢")
         # This session's own turns are already in its history.
@@ -72,7 +73,7 @@ class LongTermMemory:
                   if isinstance(entry, dict) and entry.get("session_id") != session_id]
         for entry in others[-_EVENTS_SHOWN:]:
             date = str(entry.get("timestamp", ""))[:10]
-            lines.append(f"- [{date}] {entry.get('key')}：{_clip(str(entry.get('value', '')), _EVENT_CHARACTERS)}")
+            lines.append(f"- [{date}] {_clip(str(entry.get('key')), _KEY_CHARACTERS)}：{_clip(str(entry.get('value', '')), _EVENT_CHARACTERS)}")
         return "\n".join(lines)
 
     def _add_event(self, entry: dict) -> None:
