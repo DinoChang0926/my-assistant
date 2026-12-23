@@ -6,11 +6,13 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.config import settings
 from src.core.events import AgentEvent, AgentResponse, InputSource
+from src.evolution.store import ToolStore
+from src.evolution.workshop import Workshop
 from src.memory.conversations import ConversationStore
 from src.perception.gateway import UnifiedGateway
 from src.perception.turn_view import describe_turn
@@ -42,12 +44,27 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = None
 
 
+class Answer(BaseModel):
+    """Either the position of an option, beginning at 0, or words."""
+    code: str
+    option: Optional[int] = None
+    text: Optional[str] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _has_one(self):
+        if (self.option is None) == (self.text is None):
+            raise ValueError("Give either option or text")
+        return self
+
+
 def set_dependencies(
     gateway: UnifiedGateway,
     tool_registry: ToolRegistry,
     toolbox: Toolbox,
     conversations: ConversationStore,
     recent_logs: RecentLogs,
+    workshop: Optional[Workshop] = None,
+    tool_store: Optional[ToolStore] = None,
 ) -> None:
     """Called once from the lifespan in main.py."""
     app.state.gateway = gateway
@@ -55,6 +72,8 @@ def set_dependencies(
     app.state.toolbox = toolbox
     app.state.conversations = conversations
     app.state.recent_logs = recent_logs
+    app.state.workshop = workshop
+    app.state.tool_store = tool_store
 
 
 def _dependency(name: str):
@@ -131,6 +150,22 @@ async def get_skill_details(name: str):
         if spec.name == name:
             return asdict(spec)
     raise HTTPException(status_code=404, detail=f"Skill '{name}' not found")
+
+
+@app.get("/self-made-tools")
+def list_self_made_tools():
+    """The versions, how the latest ones were made, and the questions that wait for an answer."""
+    store = _dependency("tool_store")
+    return {"tools": store.overview(), "jobs": store.recent_jobs(20), "questions": _dependency("workshop").pending_questions()}
+
+
+@app.post("/self-made-tools/answers")
+async def answer_question(answer: Answer):
+    """Words can explain or change something. Only an option can approve."""
+    workshop = _dependency("workshop")
+    if answer.option is None:
+        return {"message": await workshop.answer_in_words(answer.code, answer.text, None, None)}
+    return {"message": await workshop.answer(answer.code, answer.option, None, None)}
 
 
 # Kept for existing callers of the old path
