@@ -9,6 +9,11 @@ from jsonschema import Draft202012Validator, SchemaError
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{2,39}")
 _PARAMETER = re.compile(r"[a-z][a-z0-9_]*")
+# Enough to describe the arguments of a small tool
+_KEYWORDS = {
+    "type", "title", "description", "properties", "required", "additionalProperties", "items", "anyOf", "enum", "const", "default", "examples",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems",
+}
 MIN_EXAM_CASES = 6
 
 
@@ -82,6 +87,8 @@ def _problem_of_parameters(parameters: dict) -> str:
         Draft202012Validator.check_schema(parameters)
     except SchemaError as error:
         return f"parameters 不是正確的 JSON Schema：{error.message[:200]}"
+    if keyword := _unknown_keyword(parameters):
+        return f"parameters 不能使用 {keyword}，請改在程式裡檢查。可以用的有：{'、'.join(sorted(_KEYWORDS))}"
     properties = parameters.get("properties")
     if parameters.get("type") != "object" or not properties:
         return "parameters 必須是 type 為 object 的 JSON Schema，而且至少有一個參數"
@@ -94,6 +101,18 @@ def _problem_of_parameters(parameters: dict) -> str:
             return f"參數 {name} 是 array，必須有 items"
     # The assistant refuses fields the program does not know
     return "" if parameters.get("additionalProperties") is False else "parameters 必須設定 additionalProperties 為 false"
+
+
+def _unknown_keyword(schema: Any) -> str:
+    """The main program checks arguments with this schema, outside the sandbox. Among the other keywords are some
+    that load an address ("$ref") or can take hours ("pattern", nested "unevaluatedProperties").
+    """
+    if not isinstance(schema, dict):
+        return ""
+    if unknown := next((keyword for keyword in schema if keyword not in _KEYWORDS), ""):
+        return unknown
+    inner = [*schema.get("properties", {}).values(), *schema.get("anyOf", []), schema.get("items"), schema.get("additionalProperties")]
+    return next(filter(None, map(_unknown_keyword, inner)), "")
 
 
 def _problem_of_cases(cases: list[dict], parameters: dict) -> str:

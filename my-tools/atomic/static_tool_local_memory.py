@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
@@ -7,6 +8,10 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from src.utils.json_store import read_json, update_json
+
+
+# Keys are part of every later system prompt, so a web page must not be able to write paragraphs with them
+_KEY = re.compile(r"[\w.\- ]{1,60}")
 
 
 # --- Helper functions (module-level, replacing instance methods) ---
@@ -69,6 +74,8 @@ def _run(action: str, data_type: str, key: str, value: str) -> dict:
 
     if not key:
         raise ValueError(f"{action} 需要 key")
+    if action == "set" and not _KEY.fullmatch(key):
+        raise ValueError("key 要是簡短的名稱：最多 60 個字，只能有文字、數字、底線、點、連字號與空格")
 
     if action == "get":
         data = read_json(path, empty)

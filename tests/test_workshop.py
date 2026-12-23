@@ -8,7 +8,7 @@ import pytest
 from src.core.interfaces import AgentAnswer, CodingAgent, CodingAgentError, ToolContext
 from src.core.roles import RoleRegistry
 from src.evolution.approvals import BY_TEXT, Questions
-from src.evolution.checks import same_value
+from src.evolution.checks import problem_of_proposal, same_value
 from src.evolution.sandbox import SandboxUnavailable, ToolRun
 from src.evolution.store import ToolStore
 from src.evolution import workshop as workshop_module
@@ -435,6 +435,12 @@ class TestAnswersOfTheAgent:
         ({"parameters": {**PARAMETERS, "additionalProperties": True}}, "additionalProperties"),
         ({"parameters": {**PARAMETERS, "properties": {"n": {"type": "integer"}}}}, "description"),
         ({"parameters": {**PARAMETERS, "type": 5}}, "JSON Schema"),
+        ({"parameters": {**PARAMETERS, "$ref": "http://127.0.0.1:1/"}}, "$ref"),
+        *(({"parameters": {**PARAMETERS, "properties": {"n": {"type": "object", "description": "d", **inner}}}}, keyword) for inner, keyword in (
+            ({"properties": {"x": {"pattern": "^(a+)+$"}}}, "pattern"), ({"items": {"$dynamicRef": "file:///x"}}, "$dynamicRef"),
+            ({"anyOf": [{"unevaluatedProperties": False}]}, "unevaluatedProperties"), ({"additionalProperties": {"$ref": "#"}}, "$ref"),
+            ({"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"default": {"$ref": "http://127.0.0.1:1/"}}}, "$schema"),
+        )),
         ({"examples": [{"arguments": {"n": "3"}, "expected": 6}]}, "不符合 parameters"),
     ])
     async def test_an_unusable_proposal_is_returned_with_the_reason(self, chat, changes, problem):
@@ -634,6 +640,15 @@ class TestProblems:
         await user.request()
         user.store.save_job({**user.job, field: value})
         assert "失效" in await user.press("核准")
+
+
+def test_ordinary_parameters_are_accepted():
+    """The names of parameters are free, only the keywords are not."""
+    pattern = {"type": "array", "description": "d", "items": {"type": "string", "enum": ["$ref"]}, "minItems": 1}
+    limit = {"type": "number", "description": "d", "minimum": 0, "default": 1}
+    parameters = {"type": "object", "additionalProperties": False, "required": ["pattern"], "properties": {"pattern": pattern, "limit": limit}}
+    found = {"impossible": "", "questions": [], "tool": {**TOOL, "parameters": parameters, "examples": [{"arguments": {"pattern": ["$ref"]}, "expected": 1}]}}
+    assert problem_of_proposal(found, []) == ""
 
 
 class TestVersions:
