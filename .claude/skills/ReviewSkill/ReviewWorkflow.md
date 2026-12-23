@@ -20,11 +20,11 @@ python -m pytest
 
 Windows 上沒有啟用虛擬環境時，改用 `.\venv\Scripts\python.exe -m pytest`。必須全部通過，而且不需要模型或外部網路。
 
-改到依賴、`Dockerfile`、啟動流程或工具時，另外要接本機模型實際對話一次，並在容器內用鎖定的版本跑測試。映像檔不含測試與 pytest，所以掛載進去。在專案根目錄的 Linux 或 WSL shell 內執行；刻意不用 compose，避免測試碰到真實的 `.env` 與 `storage/`：
+改到依賴、`Dockerfile`、啟動流程或工具時，另外要接本機模型實際對話一次，並在容器內用鎖定的版本跑測試。映像檔不含測試、`sandbox/` 與 pytest，所以掛載進去。在專案根目錄的 Linux 或 WSL shell 內執行；刻意不用 compose，避免測試碰到真實的 `.env` 與 `storage/`：
 
 ```bash
 docker build -t my-assistant-test .
-docker run --rm -v "$PWD/tests:/app/tests:ro" -v "$PWD/pyproject.toml:/app/pyproject.toml:ro" my-assistant-test \
+docker run --rm -v "$PWD/tests:/app/tests:ro" -v "$PWD/sandbox:/app/sandbox:ro" -v "$PWD/pyproject.toml:/app/pyproject.toml:ro" my-assistant-test \
   sh -c "pip install -q pytest pytest-asyncio && python -m pytest -q -p no:cacheprovider"
 ```
 

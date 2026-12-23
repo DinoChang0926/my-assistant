@@ -3,6 +3,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI
@@ -11,6 +12,13 @@ from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.config import settings
+from src.core.interfaces import CodingAgent
+from src.evolution.approvals import Questions
+from src.evolution.assignments import INSTRUCTIONS
+from src.evolution.sandbox import Sandbox
+from src.evolution.store import ToolStore
+from src.evolution.workshop import Workshop
+from src.llm.claude_cli import ClaudeCli
 from src.llm.openai_compatible import OpenAICompatibleChatModel
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
@@ -21,13 +29,16 @@ from src.perception.telegram_bot import TelegramBot
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
 from src.tools.registry import ToolRegistry
+from src.tools.self_made_source import SelfMadeToolSource
 from src.tools.toolbox import Toolbox
 from src.utils.recent_logs import RecentLogs
 
 MCP_BASE_URL = "http://127.0.0.1:8001"
 
 os.makedirs(settings.SESSION_STORAGE_PATH, exist_ok=True)
-recent_logs = RecentLogs(secrets=(settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY))
+recent_logs = RecentLogs(secrets=(
+    settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY, settings.CLAUDE_CODE_OAUTH_TOKEN, settings.ANTHROPIC_API_KEY,
+))
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -63,7 +74,16 @@ async def lifespan(app: FastAPI):
 
     registry = ToolRegistry()
     await registry.refresh()
-    toolbox = Toolbox([registry, McpToolSource(f"{MCP_BASE_URL}/sse")])
+    sources = [registry, McpToolSource(f"{MCP_BASE_URL}/sse")]
+    workshop = tool_store = None
+    if settings.self_made_tools_enabled:
+        tool_store = ToolStore(storage_path / "self_made_tools")
+        sandbox = Sandbox(settings.SANDBOX_SOCKET)
+        questions = Questions(storage_path / "self_made_tools" / "questions.json")
+        workshop = Workshop(_coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)))
+        # Last, so a self-made tool can never take the place of another one
+        sources.append(SelfMadeToolSource(tool_store, sandbox, workshop))
+    toolbox = Toolbox(sources)
 
     conversations = ConversationStore(storage_path / "conversations")
     orchestrator = TaskOrchestrator(
@@ -75,7 +95,7 @@ async def lifespan(app: FastAPI):
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
-    rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs)
+    rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs, workshop, tool_store)
 
     mcp_server = McpServerProcess(MCP_BASE_URL, settings.SESSION_STORAGE_PATH)
     telegram_bot = None
@@ -83,12 +103,17 @@ async def lifespan(app: FastAPI):
     try:
         await mcp_server.start()
         if settings.TELEGRAM_BOT_TOKEN:
-            telegram_bot, scheduler = await _start_telegram(gateway)
+            telegram_bot, scheduler = await _start_telegram(gateway, workshop)
+        # If Telegram is down now, the user is told after the next start
+        if workshop and (telegram_bot or not settings.TELEGRAM_BOT_TOKEN):
+            await workshop.report_interrupted(telegram_bot.notifier if telegram_bot else lambda session_id: None)
         logger.info("Startup complete")
         yield
     finally:
         logger.info("Shutting down")
         for component_name, stop in (
+            # First, so it can still tell the user that it was interrupted
+            ("workshop", workshop and workshop.stop),
             ("scheduler", scheduler and scheduler.stop),
             ("telegram", telegram_bot and telegram_bot.stop),
             ("mcp", mcp_server.stop),
@@ -102,10 +127,34 @@ async def lifespan(app: FastAPI):
                 logger.exception("Error stopping %s", component_name)
 
 
-async def _start_telegram(gateway: UnifiedGateway):
+def _coding_agent(storage_path: Path) -> CodingAgent:
+    """The only place that knows which agents exist."""
+    if settings.CODING_AGENT == "claude":
+        return _claude(storage_path)
+    raise ValueError("Self-made tools need CODING_AGENT in .env. Supported: claude")
+
+
+def _claude(storage_path: Path) -> CodingAgent:
+    # According to its documentation Claude itself would prefer the key, which is billed separately
+    if settings.CLAUDE_CODE_OAUTH_TOKEN:
+        credentials = {"CLAUDE_CODE_OAUTH_TOKEN": settings.CLAUDE_CODE_OAUTH_TOKEN}
+    elif settings.ANTHROPIC_API_KEY:
+        credentials = {"ANTHROPIC_API_KEY": settings.ANTHROPIC_API_KEY}
+    else:
+        credentials = {}
+    if credentials:
+        # Its conversations have to outlive the container. [推論] Without credentials it needs its usual folder for the sign-in
+        credentials["CLAUDE_CONFIG_DIR"] = str((storage_path / "claude").resolve())
+    return ClaudeCli(
+        settings.CODING_AGENT_MODEL, INSTRUCTIONS, (storage_path / "coding_agent").resolve(), credentials,
+        timeout_seconds=settings.CODING_AGENT_TIMEOUT_SECONDS,
+    )
+
+
+async def _start_telegram(gateway: UnifiedGateway, workshop: Optional[Workshop]):
     """A bad token or a network problem must not take the REST API down with it."""
     try:
-        bot = TelegramBot(gateway)
+        bot = TelegramBot(gateway, workshop)
         await bot.start_bot()
         scheduler = SchedulerService(bot)
         await scheduler.start()

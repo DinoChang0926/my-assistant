@@ -16,6 +16,16 @@ class Settings(BaseSettings):
     # Upper bound for one user message, including every tool call it triggers
     TURN_TIMEOUT_SECONDS: float = 180.0
 
+    # Self-made tools. Docker Compose reads the same value and starts the sandbox they run in.
+    COMPOSE_PROFILES: str = ""
+    SANDBOX_SOCKET: str = "/run/sandbox/socket"
+    # Writes the programs of these tools. main.py knows the possible values.
+    CODING_AGENT: str = ""
+    CODING_AGENT_MODEL: str = "sonnet"
+    CODING_AGENT_TIMEOUT_SECONDS: float = 300.0
+    CLAUDE_CODE_OAUTH_TOKEN: Optional[str] = None
+    ANTHROPIC_API_KEY: Optional[str] = None
+
     # Telegram Bot
     TELEGRAM_BOT_TOKEN: Optional[str] = None
     # Comma-separated user ids. Everybody else is refused, also when this is empty.
@@ -39,6 +49,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def self_made_tools_enabled(self) -> bool:
+        return "self-made-tools" in _split(self.COMPOSE_PROFILES)
 
     @property
     def telegram_allowed_users(self) -> frozenset[int]:
