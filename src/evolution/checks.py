@@ -12,7 +12,7 @@ _PARAMETER = re.compile(r"[a-z][a-z0-9_]*")
 # Enough to describe the arguments of a small tool
 _KEYWORDS = {
     "type", "title", "description", "properties", "required", "additionalProperties", "items", "anyOf", "enum", "const", "default", "examples",
-    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems",
 }
 MIN_EXAM_CASES = 6
 
