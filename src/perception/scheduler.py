@@ -1,13 +1,14 @@
 import asyncio
-import json
-import os
 import logging
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from pathlib import Path
 from typing import Optional
 
+from telegram.error import BadRequest, Forbidden, TelegramError
+
 from src.config import settings
 from src.perception.telegram_bot import TelegramBot
+from src.utils.json_store import read_json, update_json
 
 logger = logging.getLogger(__name__)
 
@@ -58,44 +59,32 @@ class SchedulerService:
             await asyncio.sleep(sleep_seconds)
 
     async def _tick(self):
-        """Check all active reminders in local_memory.json."""
-        if not self.memory_file.exists():
-            return
-
-        try:
-            with open(self.memory_file, 'r', encoding='utf-8') as f:
-                memory = json.load(f)
-        except Exception as e:
-            logger.error(f"Failed to read memory file for scheduler: {e}")
-            return
-
+        """Send every reminder that is due."""
+        memory = await asyncio.to_thread(read_json, self.memory_file, {})
         now = datetime.now()
-        updated = False
-        
-        # Reminders are stored with "reminder_" prefix
         for key, data in memory.items():
-            if not key.startswith("reminder_") or not isinstance(data, dict):
+            # Reminders are stored with "reminder_" prefix
+            if not key.startswith("reminder_") or not isinstance(data, dict) or not data.get("active", True):
                 continue
-            
-            if not data.get("active", True):
-                continue
-            
-            if self._should_trigger(data, now):
-                await self._trigger(key, data)
-                data["last_triggered"] = now.isoformat()
-                
-                # Auto-disable single reminders
-                if data.get("schedule", {}).get("type") == "once":
-                    data["active"] = False
-                    
-                updated = True
-
-        if updated:
             try:
-                with open(self.memory_file, 'w', encoding='utf-8') as f:
-                    json.dump(memory, f, ensure_ascii=False, indent=4)
-            except Exception as e:
-                logger.error(f"Failed to save updated memory after scheduler tick: {e}")
+                due = self._should_trigger(data, now)
+            except (AttributeError, TypeError, ValueError) as error:
+                logger.error("Reminder %s has an invalid schedule: %s", key, error)
+                continue
+            if due:
+                deliverable = await self._trigger(key, data)
+                if deliverable is not None:
+                    await asyncio.to_thread(self._mark_handled, key, data, now, deliverable)
+
+    def _mark_handled(self, key: str, sent: dict, now: datetime, deliverable: bool) -> None:
+        """Sending takes time, so change only this reminder in the file as it is now."""
+        with update_json(self.memory_file, {}) as memory:
+            current = memory.get(key)
+            if not isinstance(current, dict) or current.get("schedule") != sent["schedule"]:
+                return  # Deleted or rescheduled while it was being sent
+            current["last_triggered"] = now.isoformat()
+            if not deliverable or current["schedule"].get("type") == "once":
+                current["active"] = False
 
     def _should_trigger(self, data: dict, now: datetime) -> bool:
         """Determines if a reminder should trigger based on its schedule."""
@@ -184,31 +173,19 @@ class SchedulerService:
 
         return False
 
-    async def _trigger(self, key: str, data: dict):
-        """Sends the reminder message via Telegram."""
-        text = data.get("text", "時間到了！")
-        chat_id_pref = data.get("chat_id") # e.g. "telegram_123456"
-        
-        chat_id = None
-        if chat_id_pref and chat_id_pref.startswith("telegram_"):
-            try:
-                chat_id = int(chat_id_pref.replace("telegram_", ""))
-            except ValueError:
-                pass
-        
-        if not chat_id:
-            logger.warning(f"No valid chat_id found for reminder {key}: {chat_id_pref}")
-            return
-
-        logger.info(f"Triggering reminder {key} for chat_id {chat_id}")
-        
+    async def _trigger(self, key: str, data: dict) -> Optional[bool]:
+        """Send the reminder. Returns True when sent, False when it can never be sent, None to try again."""
+        chat_id = str(data.get("chat_id") or "").removeprefix("telegram_")
+        logger.info("Triggering reminder %s for chat_id %s", key, chat_id)
         try:
-            # Access the bot instance from the wrapper
-            if self.bot and self.bot.app:
-                await self.bot.app.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"⏰ **提醒時間到！**\n\n{text}",
-                    parse_mode="Markdown"
-                )
-        except Exception as e:
-            logger.error(f"Failed to send Telegram reminder {key}: {e}")
+            # Plain text: the user's words may contain characters that Markdown would reject
+            await self.bot.app.bot.send_message(
+                chat_id=int(chat_id), text=f"⏰ 提醒時間到！\n\n{data.get('text') or '時間到了！'}"
+            )
+        except (ValueError, BadRequest, Forbidden) as error:
+            logger.error("Reminder %s cannot be delivered and was switched off: %s", key, error)
+            return False
+        except TelegramError as error:
+            logger.warning("Reminder %s was not sent, trying again in a minute: %s", key, error)
+            return None
+        return True

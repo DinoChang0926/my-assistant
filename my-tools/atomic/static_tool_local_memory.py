@@ -1,37 +1,25 @@
-import json
+import asyncio
 import os
+import re
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from src.utils.json_store import read_json, update_json
+
+
+# Keys are part of every later system prompt, so a web page must not be able to write paragraphs with them
+_KEY = re.compile(r"[\w.\- ]{1,60}")
 
 
 # --- Helper functions (module-level, replacing instance methods) ---
 
 def _get_file_path(data_type: str) -> Path:
     storage_dir = Path(os.environ.get("STORAGE_PATH", "storage"))
-    storage_dir.mkdir(exist_ok=True)
     filename = "local_memory.json" if data_type == "fact" else "event_log.json"
     return storage_dir / filename
-
-
-def _load_data(data_type: str):
-    path = _get_file_path(data_type)
-    if not path.exists():
-        return {} if data_type == "fact" else []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {} if data_type == "fact" else []
-
-
-def _save_data(data_type: str, data):
-    path = _get_file_path(data_type)
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Error saving {data_type} data: {e}")
 
 
 def _cleanup_event_log(logs: list) -> list:
@@ -56,10 +44,10 @@ def _cleanup_event_log(logs: list) -> list:
 # --- Tool definition ---
 
 async def local_memory(
-    action: str, 
-    data_type: str = "fact", 
-    key: str = "", 
-    value: str = ""
+    action: Annotated[Literal["set", "get", "delete", "list"], Field(description="set 儲存、get 讀取、delete 刪除、list 全部列出")],
+    data_type: Annotated[Literal["fact", "event"], Field(description="fact 長期事實、event 近期事件")] = "fact",
+    key: Annotated[str, Field(description="簡短的英文名稱，例如 cat_name。list 以外都要填")] = "",
+    value: Annotated[str, Field(description="要儲存的內容，set 必填")] = "",
 ) -> dict:
     """
     儲存與讀取記憶的工具。支援兩種類型：
@@ -72,70 +60,49 @@ async def local_memory(
     - 'delete': 刪除特定記憶 (需提供 data_type, key)。
     - 'list': 列出所有鍵值 (需提供 data_type)。
     """
-    if not action:
-        return {"status": "error", "message": "Missing 'action' parameter."}
+    return await asyncio.to_thread(_run, action, data_type, key, value)
 
-    data = _load_data(data_type)
+
+def _run(action: str, data_type: str, key: str, value: str) -> dict:
+    path = _get_file_path(data_type)
+    empty = {} if data_type == "fact" else []
 
     if action == "list":
-        if data_type == "fact":
-            keys = list(data.keys())
-        else:
-            keys = [entry.get("key") for entry in data]
+        data = read_json(path, empty)
+        keys = list(data) if data_type == "fact" else [entry.get("key") for entry in data]
         return {"status": "success", "data_type": data_type, "keys": keys}
 
     if not key:
-        return {"status": "error", "message": f"Action '{action}' requires a 'key'."}
+        raise ValueError(f"{action} 需要 key")
+    if action == "set" and not _KEY.fullmatch(key):
+        raise ValueError("key 要是簡短的名稱：最多 60 個字，只能有文字、數字、底線、點、連字號與空格")
 
-    if action == "set":
-        if value is None:
-            return {"status": "error", "message": "Action 'set' requires a 'value'."}
-
-        if data_type == "fact":
-            data[key] = value
-        else:
-            new_entry = {
-                "timestamp": datetime.now().isoformat(),
-                "key": key,
-                "value": value,
-            }
-            data.append(new_entry)
-            data = _cleanup_event_log(data)
-
-        _save_data(data_type, data)
-        return {"status": "success", "message": f"Saved as {data_type}.", "key": key}
-
-    elif action == "get":
-        if data_type == "fact":
-            if key in data:
-                return {"status": "success", "value": data[key]}
-        else:
+    if action == "get":
+        data = read_json(path, empty)
+        if data_type == "fact" and key in data:
+            return {"status": "success", "value": data[key]}
+        if data_type == "event":
             for entry in reversed(data):
                 if entry.get("key") == key:
-                    return {
-                        "status": "success",
-                        "value": entry.get("value"),
-                        "timestamp": entry.get("timestamp"),
-                    }
+                    return {"status": "success", "value": entry.get("value"), "timestamp": entry.get("timestamp")}
+        return {"status": "not_found", "message": f"{data_type} 中沒有 {key}"}
 
-        return {"status": "not_found", "message": f"'{key}' not found in {data_type}."}
+    with update_json(path, empty) as data:
+        if action == "set":
+            if data_type == "fact":
+                data[key] = value
+            else:
+                entry = {"timestamp": datetime.now().isoformat(), "key": key, "value": value}
+                data[:] = _cleanup_event_log([*data, entry])
+            return {"status": "success", "message": f"已儲存到 {data_type}", "key": key}
 
-    elif action == "delete":
         if data_type == "fact":
-            if key in data:
-                del data[key]
-                _save_data(data_type, data)
-                return {"status": "success", "message": f"Deleted {key} from facts."}
+            found = key in data
+            data.pop(key, None)
         else:
-            initial_len = len(data)
-            data = [e for e in data if e.get("key") != key]
-            if len(data) < initial_len:
-                _save_data(data_type, data)
-                return {
-                    "status": "success",
-                    "message": f"Deleted all {key} entries from events.",
-                }
-
-        return {"status": "not_found", "message": "Nothing to delete."}
-
-    return {"status": "error", "message": f"Unknown action '{action}'."}
+            kept = [entry for entry in data if entry.get("key") != key]
+            found = len(kept) < len(data)
+            data[:] = kept
+    if not found:
+        return {"status": "not_found", "message": f"{data_type} 中沒有 {key}"}
+    return {"status": "success", "message": f"已從 {data_type} 刪除 {key}"}

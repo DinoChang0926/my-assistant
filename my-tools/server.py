@@ -24,7 +24,7 @@ from atomic.static_tool_url_fetcher import url_fetcher
 from atomic.static_tool_local_memory import local_memory
 from atomic.static_tool_secret_manager import (
     secret_manager_store,
-    secret_manager_read,
+    secret_manager_check,
     secret_manager_delete
 )
 from atomic.static_tool_google_auth import google_auth
@@ -37,7 +37,7 @@ REGISTERED_TOOLS = [
     "url_fetcher",
     "local_memory",
     "secret_manager_store",
-    "secret_manager_read",
+    "secret_manager_check",
     "secret_manager_delete",
     "google_auth",
     "google_calendar",
@@ -48,7 +48,7 @@ REGISTERED_TOOLS = [
 # 註冊工具
 for fn in [
     web_search, url_fetcher, local_memory,
-    secret_manager_store, secret_manager_read, secret_manager_delete,
+    secret_manager_store, secret_manager_check, secret_manager_delete,
     google_auth, google_calendar, schedule_reminder,
     log_reader
 ]:

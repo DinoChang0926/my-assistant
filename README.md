@@ -1,333 +1,374 @@
-# AI Agent Modular Monolith
+# my-assistant
 
-基於 **模組化單體 (Modular Monolith)** 架構開發的智慧型代理人系統。整合了 **FastAPI** 與 **GitHub Copilot SDK**，支援多模態輸入感知（API/Telegram）、動態意圖路由與雙層長期記憶生命週期管理。
+自架的個人 AI 助理。透過 Telegram 或 REST API 對話，能搜尋網頁、管理行事曆與提醒，並記住重要的事。預設使用本機的 Qwen3 8B，對話內容不需要送到雲端模型；只有選擇開啟的[自製工具](#自製工具)會使用雲端的 Claude。
 
-## 🌟 核心特性
+以 Python、FastAPI 與 MCP 實作。對話迴圈、對話紀錄與上下文管理都是自己寫的，沒有使用 agent 框架。
 
-- **模組化單體架構**: 清楚的層級劃分：感知層、大腦層、記憶層、技能層 (Skills)。
-- **自我進化機制 (Agentic Self-Evolution)**: Agent 可於運行時偵測能力缺失，自動編寫、測試並部署新技能，無需重啟服務。動態技能具備獨立的子進程沙盒 (Subprocess Sandbox) 隔離執行，防止記憶體洩漏與主階段阻塞。
-- **元技能系統 (Meta-Skills)**: 提供 `create_tool`、`inspect_tool`、`reload_tools` 等核心開發技能。
-- **本機記憶與事件追蹤 (Dual Memory Resilience)**:
-  - **長期事實 (Facts)** → `storage/local_memory.json`：永久儲存使用者個人化資訊。
-  - **近期事件 (Events)** → `storage/event_log.json`：具有自動清理與單行壓縮注入機制 (Hard Cap 600ch)。
-- **工具索引架構 (Tool Index Architecture)**: 預設僅載入核心工具集，提供輕量化文字索引，支援透過 `activate_tools` 按需升級 Session 載入完整 Schema，徹底解決 Copilot API Payload 超限問題。
-- **MCP 韌性降級模式 (Degraded Mode)**: `my-tools/server.py` 以 SSE 子行程啟動；若 MCP 啟動失敗或中途異常，主流程仍維持可用，並在背景自動重試重啟，不會直接終止 API 主服務。
-- **安全代碼驗證**: 整合 AST 靜態分析，白名單限制 import 模組，禁止危險函數 (`subprocess`, `eval` 等)。
-- **自動故障修復 (Auto-Recovery)**: 偵測到 SDK 管道中斷、`session.idle` timeout、`Session not found` 或 400 Overflow 時，會自動執行保護與重試。Supervisor 角色優先保留既有 Session 歷史，`idle-timeout` 會先用原工具配置重試，避免把「工具不可用」狀態寫入長期對話脈絡。
-- **Session 併發保護 (Concurrency Guard)**: 同一 Session 同時只能處理一則訊息，避免多則訊息對同一 SDK Session 並行 `send_and_wait` 造成 idle-timeout。第二則訊息會立即回覆「仍在處理中」，保護管線穩定。
-- **異步主動回饋機制 (True Async Feedback)**: 背景委派任務完工後，會透過系統事件主動注入主助理工作階段，由主助理以自然語言推播通知，完全不需使用者輪詢。
-- **依賴管理**：以 `pyproject.toml` 為唯一套件定義來源，`requirements.txt` 同步維護最低版本限制。防止 Agent 動態安裝未知依賴。（建議使用 `pip-compile` 生成完全鎖定的 lock file）
-- **GitOps PR 工作流 🚧 (規劃中)**: 工具的建立與修改將改透過 GitHub Branch 與 PR 進行，實現人類在環 (Human-in-the-loop) 的代碼審核。
+## 特色
 
-## 📁 目錄結構
+- **模型可抽換**：大腦層只依賴 `ChatModel` 介面。任何提供 OpenAI 相容 `/chat/completions` 的服務都能接上，換模型只改環境變數。
+- **工具每輪重新讀取**：工具清單不綁在對話上，新工具在既有對話的下一句就能使用。
+- **降級執行**：MCP 工具伺服器中斷時仍可對話，助理會說明哪些功能暫時不能用；系統在背景重新啟動它。
+- **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上；長期事實與近期事件由所有對話共用。
+- **自我修正**：工具參數填錯時，由程式退回並要求模型改正，不會失敗一次就放棄。
+- **憑證不外露**：經過密鑰工具的值，在送出回覆、寫入對話紀錄與事件紀錄前會遮蔽。工具不會把存好的憑證交給模型，助理只能回答有沒有存。
+- **自己做工具**（預設關閉）：依你的要求由 Claude 寫程式，在隔離環境實際執行，經你核准才啟用。見[自製工具](#自製工具)。
 
-```text
-my-assistant/
-├── .agents/             # Copilot Agent 設定 (rules, skills, workflows)
-├── src/
-│   ├── config.py        # 全域設定 (Pydantic Settings, 讀取 .env)
-│   ├── main.py          # 啟動入口 (FastAPI lifespan + Telegram)
-│   ├── core/            # 標準化事件與介面定義
-│   ├── perception/      # 感知層 (FastAPI, Gateway, Scheduler, Telegram)
-│   ├── brain/           # 大腦層 (Router, Orchestrator, Prompts, TaskManager)
-│   ├── memory/          # 記憶層 (SessionManager)
-│   ├── tools/           # 技能層骨架 (Registry, BaseTool)
-│   │   └── static/      # 元技能 (create, inspect, reload, task_control, delegate_mechanic)
-│   └── utils/           # 共用工具 (SecretManager)
-├── my-tools/            # 獨立工具層 (Phase 3 MCP)
-│   ├── atomic/          # MCP 伺服器託管的原子工具
-│   ├── server.py        # MCP 伺服器入口 (FastMCP)
-│   └── pyproject.toml   # 工具專屬依賴宣告
-├── scripts/             # 除錯與診斷腳本
-├── tests/               # 自動化測試
-├── requirements.txt     # 鎖定版依賴清單
-└── storage/             # 持久化儲存區
-    ├── local_memory.json       # 長期記憶 (使用者事實、偏好)
-    ├── event_log.json          # 事件紀錄 / 對話摘要 (自動清理)
-    ├── .secrets.enc            # Docker 環境加密憑證檔
-    ├── copilot_sdk/            # SDK Session 持久化資料
-    ├── google_credentials.json # Google API 憑證
-    └── dynamic_tools/          # 自進化產生的動態技能
-        └── skills_index.json   # 工具文字索引 (供 activate_tools 查詢)
+## 架構
+
+```mermaid
+graph TD
+    Telegram --> Gateway
+    REST[REST API] --> Gateway
+    Gateway -->|每個對話一次處理一則| Router[意圖路由]
+    Router --> Orchestrator
+    Orchestrator --> Loop[對話迴圈]
+    Loop <-->|ChatModel 介面| Model[Ollama / 其他相容服務]
+    Loop <--> Toolbox
+    Toolbox --> Local[主程式內的工具]
+    Toolbox -->|SSE| MCP[MCP 工具伺服器<br/>獨立行程]
+    Orchestrator <--> Memory[(對話紀錄<br/>長期記憶)]
 ```
 
-## 🧰 內建原子工具 (Atomic Tools)
+一則訊息的處理順序：
 
-| 工具名稱 | 描述 |
-|---|---|
-| `web_search` | 使用 DuckDuckGo 搜尋網頁 |
-| `url_fetcher` | 抓取網頁內容 (BeautifulSoup) |
-| `google_auth` | Google API OAuth2 認證 |
-| `google_calendar` | 讀寫 Google 行事曆事件 |
-| `activate_tools` | 動態激活/載入指定類別的工具 |
-| `schedule_reminder` | 管理定期提醒任務 (支援 once, daily, weekly, yearly) |
-| `send_telegram_buttons` | 在 Telegram 發送 Inline 按鈕 |
-| `local_memory` | 讀寫本機長期記憶與事件紀錄 |
-| `secret_manager_store` | 安全儲存各種服務或 API 的密碼、Token，支援 Docker 持久化 |
-| `secret_manager_read` | 在需要呼叫外部 API 時，由背景安全抓取憑證值 |
-| `secret_manager_delete` | 從安全儲存庫徹底清除某個憑證 |
+1. `Gateway` 鎖定該對話。同一個對話還在處理上一則時，直接回覆「仍在處理中」。
+2. `Router` 用關鍵字選擇角色：要求架構圖時使用架構師，其餘使用一般助理。
+3. `Orchestrator` 讀取目前可用的工具、長期記憶和最近幾輪對話，組成 system prompt。
+4. `AgentLoop` 呼叫模型、檢查並執行工具、把結果交回模型，直到模型用文字回答（最多 8 次）。參數不符時會要求模型改正，見[自我修正](#自我修正)。
+5. 完整結束的回合寫入紀錄，成為之後的對話歷史。失敗或逾時的回合也會保存，但只供檢視，模型不會再看到。
 
-## 🚀 快速開始
+### 目錄結構
 
-### 1. 環境準備
+```text
+src/
+├── main.py              組裝所有元件
+├── config.py            環境變數
+├── core/                介面、事件、角色
+├── llm/                 模型後端、寫程式的命令列程式
+├── brain/               路由、對話迴圈、上下文長度控制
+├── memory/              對話紀錄、長期記憶、憑證遮蔽
+├── evolution/           自製工具：製作流程、核准、版本、隔離環境的連線
+├── tools/               工具箱、MCP 連線與行程管理、主程式內的工具
+├── perception/          Telegram、REST API、提醒排程
+└── utils/               共用檔案讀寫、憑證存放
+my-tools/                MCP 工具伺服器（獨立行程、獨立宣告依賴）
+docker/                  建置映像時安裝命令列程式
+sandbox/                 執行自製工具的隔離環境（獨立容器，只有標準函式庫）
+ollama/Modelfile         調整過上下文長度的模型設定
+tests/                   自動化測試，不需要模型或外部網路
+storage/                 執行時的資料（不進版本控制）
+```
 
-建立 `.env` 檔案並填入必要的 Token：
+## 快速開始
+
+需要 [Ollama](https://ollama.com/) 和約 8 GB 顯示記憶體。
+
+### 1. 準備模型
+
+```bash
+ollama pull qwen3:8b
+ollama create my-assistant-qwen3 -f ollama/Modelfile
+```
+
+第二行沿用同一份權重，只把上下文長度從 4096 調高到 8192。**這一步不能省**：超過上下文長度時，Ollama 會直接丟掉舊訊息，而且不回報錯誤。
+
+### 2. 設定
 
 ```bash
 cp .env.example .env
 ```
 
-必填變數：
-
-| 變數名稱 | 必填 | 說明 |
+| 變數 | 預設值 | 說明 |
 |---|---|---|
-| `COPILOT_GITHUB_TOKEN` | ✅ | GitHub Token (需具備 Copilot 相關權限) |
-| `TELEGRAM_BOT_TOKEN` | 選填 | Telegram Bot Token (設定後自動啟動，支援 Session Mapping 無縫接續) |
-| `COPILOT_MODEL` | 選填 | 主對話模型 (預設: `claude-sonnet-4.5`) |
-| `COPILOT_EVOLUTION_MODEL` | 選填 | 自進化專用模型 (預設: `claude-sonnet-4.5`) |
-| `GITHUB_REPO_NAME` | 選填 | PR 目標儲存庫 (格式: `owner/repo`，GitOps 功能規劃中) |
-| `SECRET_MASTER_KEY` | 選填 | Docker 環境下加密憑證用的主金鑰 (初次啟動時自動生成) |
-| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` | 選填 | 郵件發送設定 (Gmail 需使用應用程式密碼) |
+| `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | 模型服務位址 |
+| `LLM_MODEL` | `my-assistant-qwen3` | 模型名稱 |
+| `LLM_API_KEY` | 無 | 使用雲端服務時才需要 |
+| `LLM_CONTEXT_TOKENS` | `8192` | 不可大於模型服務實際使用的上下文長度 |
+| `LLM_MAX_REPLY_TOKENS` | `1024` | 單次回覆上限 |
+| `LLM_REASONING_EFFORT` | `none` | 關閉 Qwen3 的思考模式；服務不支援這個欄位時留空 |
+| `TURN_TIMEOUT_SECONDS` | `180` | 一則訊息的處理時間上限，包含所有工具呼叫 |
+| `TELEGRAM_BOT_TOKEN` | 無 | 不填就只啟動 REST API |
+| `TELEGRAM_ALLOWED_USER_IDS` | 無 | 可以使用機器人的 Telegram 使用者編號，以逗號分隔。沒填時拒絕所有人，並在回覆中告知對方的編號 |
+| `API_HOST` / `API_PORT` | `127.0.0.1` / `8000` | API 沒有身分驗證，預設只開放本機 |
+| `API_ALLOWED_HOSTS` | `127.0.0.1,localhost` | 可以用哪些主機名稱呼叫 API。用來擋掉瀏覽器中其他網站送來的請求 |
+| `SESSION_MAX_TURNS` | `10` | 最多帶入幾輪歷史對話 |
+| `COMPOSE_PROFILES` | 無 | 填 `self-made-tools` 開啟[自製工具](#自製工具) |
+| `CODING_AGENT` / `CODING_AGENT_MODEL` | 無 / `sonnet` | 寫工具的命令列程式與模型，目前支援 `claude`。更改前者後要重新建置映像 |
+| `CODING_AGENT_TIMEOUT_SECONDS` | `300` | 它單次回答的時間上限 |
+| `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | 無 | Claude 的登入方式，二選一 |
+| `SECRET_MASTER_KEY` | 自動產生 | 加密憑證檔用的主金鑰。使用 Docker 時請自行設定，否則重建容器後無法解開已存的憑證 |
 
-### 2. 安裝
+### 3. 啟動
 
-本專案支援 Docker 部署與本機開發。
-
-#### 方法 A：Docker (推薦)
+**Docker（Linux，或 WSL 內的 Docker）**
 
 ```bash
-docker-compose up --build
-```
-
-啟動後服務監聽於容器內的 **port 8000**，`docker-compose.yml` 預設映射為 `8081:8000`，可自行調整：
-
-```bash
-# REST API 存取地址
+docker compose up --build
 curl http://localhost:8081/health
 ```
 
-若這次是測試驗證用途，結束後請關閉容器避免殘留背景實例：
+容器使用主機網路，因此能連到只監聽 `127.0.0.1` 的 Ollama，不必把 Ollama 開放給其他機器。要換連接埠時設定 `AGENT_PORT`。
+
+**本機**
 
 ```bash
-wsl docker compose down
+python -m venv venv
+source venv/bin/activate        # Windows：.\venv\Scripts\activate
+pip install -r requirements.txt
+python -m src.main
 ```
 
-#### 方法 B：本機開發 (Local Development)
+### 4. 對話
 
-若要進行開發或除錯，建議使用虛擬環境：
+```bash
+curl -X POST http://localhost:8081/chat \
+  -H "Content-Type: application/json" \
+  -d '{"content": "請記住我喜歡喝無糖綠茶", "session_id": "me"}'
+```
 
-1. **建立並啟用虛擬環境**:
+上面是 Docker 的連接埠；在本機直接執行時，把 `8081` 換成 `8000`。
 
-   Windows:
+使用相同的 `session_id` 就會接續同一個對話。沒有提供時會產生新的，並放在回應的 `metadata.session_id`。模型沒有成功回覆時，`metadata.failed` 為 `true`，`tool_calls` 仍會列出中斷前執行過的工具。
 
-   ```powershell
-   python -m venv venv
-   .\venv\Scripts\activate
-   ```
-
-   Linux/macOS:
-
-   ```bash
-   python -m venv venv
-   source venv/bin/activate
-   ```
-
-2. **安裝依賴**:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **啟動服務**:
-
-   ```bash
-   # 務必使用 module 方式啟動，否則會遇到 Import Error
-   python -m src.main
-   ```
-
-### 3. REST API 端點
-
-系統啟動後預設監聽 `0.0.0.0:8000`，Docker 映射為 `8081:8000`。
+## REST API
 
 | 方法 | 路徑 | 說明 |
 |---|---|---|
 | `GET` | `/health` | 健康檢查 |
-| `POST` | `/chat` | 對話端點 (接受 `{"content": "..."}`) |
-| `GET` | `/skills` | 列出所有已註冊的技能及參數規範 |
-| `POST` | `/skills/reload` | 觸發熱重載，使新技能立即生效 |
-| `GET` | `/skills/{name}` | 查詢特定技能的實作細節與 Schema |
+| `POST` | `/chat` | 對話 |
+| `GET` | `/inspect` | 檢視頁：對話與系統 log |
+| `GET` | `/turns` | 最近的對話與每一步的細節，`limit` 預設 100、最多 500 |
+| `GET` | `/logs` | 這次啟動後的系統 log，最多 5,000 筆；`after` 只取這個編號之後的 |
+| `GET` | `/skills` | 目前可用的工具，以及連不上的工具來源 |
+| `GET` | `/skills/{name}` | 單一工具的參數格式 |
+| `GET` | `/self-made-tools` | 自製工具的版本、最近的製作過程，以及等待回答的問題 |
+| `POST` | `/self-made-tools/answers` | 回答問題：`code` 加上 `option`（選項的位置，從 0 開始）或 `text` |
+| `POST` | `/skills/reload` | 重新載入主程式內的工具模組 |
 
-### 4. 常見問題 (Troubleshooting)
+## 自我修正
 
-#### 除錯 Log 地圖
+小模型常常填錯工具參數，收到錯誤後又直接放棄。這裡採用和開發流程相同的循環：檢查、改正、再檢查，次數有上限，過程留下紀錄。
 
-- `storage/debug.log`：主程式 runtime log。優先查看 traceback、模組名稱與錯誤時間戳。
-- `scripts/diagnose_output.txt`：`scripts/diagnose_tools.py` 的診斷輸出，適合用於工具載入異常排查。
-- `storage/event_log.json`：近期事件摘要與流程紀錄，不等同完整例外堆疊。
-- 建議排查順序：先看 `storage/debug.log`，再看 `scripts/diagnose_output.txt`，最後用 `storage/event_log.json` 補流程脈絡。
-- Agent 可透過 `log_reader` 工具查詢上述來源，建議先用 `mode='summary'`，再用 `keyword` 縮小範圍。
-- 為避免 session 過長，單次查詢輸出預設上限為 2000 字元，不建議直接要求整份 raw log。
+1. **檢查**：執行前以工具宣告的格式檢查參數。不符時不執行，並告訴模型哪個欄位有問題，附上正確的範例。
+2. **改正**：模型如果放棄，程式會要求它改正後再呼叫一次。缺少的資訊只有使用者知道時，它可以反問。
+3. **停止**：同一則訊息最多退回 3 次。仍然不行時停止，並在回覆中附上具體原因。
+4. **不重複犯錯**：失敗的工具呼叫不會帶進之後的對話，因為小模型會照抄看得到的錯誤。對話檔仍保留完整內容。
 
-- **Failed to list models (400)**: 代表 `COPILOT_GITHUB_TOKEN` 無效、過期或權限不足。請重新生成 Token 並確保勾選 `repo` 與 `Copilot` 相關權限（若有）。
-- **ModuleNotFoundError: No module named 'src'**: 請確認您是在專案根目錄執行，且使用 `python -m src.main` 而非 `python src/main.py`。
-- **SMTPAuthenticationError (535)**: 若使用 Gmail，須使用**應用程式密碼 (App Password)** 而非登入密碼。
-  - 至 [Google 帳戶安全性](https://myaccount.google.com/security) 開啟兩步驟驗證，再建立應用程式密碼填入 `.env` 的 `SMTP_PASS`。
-- **工具啟動時報 `error instantiating tool`**: 表示該工具的原始碼有問題（例如缺少 abstract method 的實作）。請刪除對應的 `.py` 檔案後重新啟動。
-- **`400 invalid_request_body` (CAPIError)**: Session 歷史可能過長或工具 Schema 不合法。
-  - *歷史過長*：系統會自動偵測並重置 Session，繼續對話。新版 SessionManager 會在下一輪對話自動透過 `resume_session` 重新接續，或失敗時自動建立新 Session，無需手動操作。
-  - *Schema 不合法*：確認動態工具的 `parameters` 中，`array` 型別必須有 `items`，`object` 型別必須有 `properties`。可呼叫 `inspect_tool` 工具或查看 `GET /skills/{name}` 確認格式。
-- **MCP 無法連線 / `127.0.0.1:8001` 連線拒絕**:
-   - 主流程不會退出，系統會進入 degraded mode 並持續背景重試 MCP 重啟。
-   - SessionManager 會自動以「不掛載 `mcp_servers`」的安全配置重試建立或恢復 Session，讓核心對話流程持續可用。
-   - 系統會先檢查 `http://127.0.0.1:8001/sse` 與 `http://127.0.0.1:8001/status`：
-      - 若本機子程序啟動失敗，但偵測到既有外部 MCP 健康可用，會直接接管既有服務，不進入 degraded mode。
-      - 若 `/status` 暫不可用，會退回僅以 SSE 可達性判斷（相容舊版 MCP）。
-   - 可手動確認狀態：`curl http://127.0.0.1:8001/status`
-   - **降級後自動恢復**：MCP Monitor 偵測到 MCP 重新上線時，會自動清除以無 MCP 建立的 Session cache，下次對話將重新帶 MCP 建立 Session，不需手動重啟。
-   - **啟動時主動驗證**：MCP 啟動後會立即呼叫 `/status`，將 transport、工具數量、工具清單寫入 `storage/debug.log`，測試階段可直接確認 MCP 是否正常掛載。
-   - **Monitor 防抖機制**：首次檢查延遲 10 秒（等 MCP 完整啟動），穩定期間每 15 秒檢查一次。單次失敗不立即重啟，會再等 5 秒重試，連續 2 次失敗才觸發重啟，避免 flapping。
-   - MCP 相關狀態變更（啟動、降級、恢復、Session 升級）均會寫入 `storage/debug.log`（logger: `src.main`），不再僅輸出到 stdout。
-   - SessionManager 的 Session 建立、恢復、降級、升級等操作亦已改用 `logging` 寫入 `storage/debug.log`（logger: `src.memory.manager`），便於追蹤完整流程。
-- **Docker 啟動時 `AttributeError: 'dict' object has no attribute 'cli_path'`**:
-  - 代表容器中的 `github-copilot-sdk` API 版本與本機不同（新版本要求使用 typed config，而非 dict options）。
-  - 專案已內建相容初始化：新舊 SDK 介面會自動分流，不需手動改環境變數。
-- **`Timeout after 60.0s waiting for session.idle`**:
-   - 若發生於 Supervisor Session，系統不會強制重建 Session，會先保留歷史並以原工具配置重試一次。
-   - 若重試仍失敗，才會回傳可重試提示，避免將「本輪降級」訊息寫入長期會話並污染後續判斷。
-   - 針對「新增備忘錄」語句，若兩次 SDK 呼叫都失敗，系統會啟用緊急保底，直接寫入 `storage/local_memory.json`，確保備忘錄不遺失。
-   - **常見成因**：快速連送兩則訊息，導致同一 Session 被併發 `send_and_wait`。已透過 `UnifiedGateway` 的 per-session Lock 防護：第二則訊息會立即回覆「仍在處理中」，不再搶佔 SDK pipe。
-- **`Session not found: <session_id>`**:
-   - 常見於本機快取仍持有舊 Session 物件，但 SDK 端已清除該 Session。
-   - 系統會自動 invalidate 快取並嘗試 force-recreate 單次重送，若仍失敗才回傳可重試訊息。
-- **模型誤判「工具不可用」但實際可用**:
-   - 系統保留模型決策，但新增高風險敘述校正層：若回覆聲稱「降級模式 / 工具不可用 / 儲存失敗」，會先做即時 MCP 探測（`/sse` + `/status`）交叉驗證。
-   - 若探測顯示 MCP 健康，系統會先觸發同輪「模型自我校正重答」一次；重答失敗時才退回附加校正訊息，要求以本輪可驗證結果為準，降低歷史語境造成的誤判延續。
-- **如何確認 MCP 呼叫到底有沒有成功？**
-   - 系統已加入 per-turn 事件監聽 log，請在 `storage/debug.log` 搜尋 `TurnEvent` 關鍵字。
-   - 主要標記：
-      - `tool.start`：模型已開始呼叫工具（可視為 MCP/工具呼叫起點）
-      - `tool.end`：工具回傳完成（可檢查 result 是否 success/failure）
-      - `session.idle`：本輪對話正式收斂
-      - `session.error`：SDK 回合內部錯誤
-   - 若只看到 `tool.start` 但沒有 `tool.end` 或 `session.idle`，表示回合可能卡在工具執行或事件收斂階段。
-- **Agent 無法讀取儲存好的憑證 (Secret Manager)**：
-  - 若在 Windows/macOS **本機**執行，憑證將會存放在作業系統的 Credential Manager 內，請檢查 OS 層級管理員 (`keyring` 負責存取)。
-  - 若在 **Docker** 環境執行，Secret Manager 會預設回退使用加密檔案 `.secrets.enc`。如果容器重啟後憑證遺失，請檢查是否有一併掛載 `./storage:/app/storage`，且您的 `.env` 內是否有正確的 `SECRET_MASTER_KEY` (初次啟動時自動生成)。
-- **動態技能執行失敗或超時 (Timeout)**：
-  - 自進化產生的動態技能 (`dynamic_tool_*.py`) 已改為獨立的子進程腳本執行。系統預設給定 15 秒的執行極限，超時將被強制中止 (`process.kill()`)。
-  - 若遇執行錯誤，您可以直接手動透過命令列測試：`echo '{"arg":"val"}' | python storage/dynamic_tools/general/dynamic_tool_xxx.py`，並觀測是否成功於單行輸出合法 JSON，任何除錯資訊皆應走 `stderr`。
+只有確定還沒執行的呼叫會要求改正。已經執行才失敗的工具不會自動重試，以免重複建立提醒或行程。
 
-## 🛠️ 自我進化工作流 (Evolution Flow)
+以實際發生過的失敗測試（2026-12-19，本機 Qwen3 8B，對話中已有一次失敗的按鈕呼叫，再次要求傳送按鈕）：
 
-1. **偵測缺失**: 模型發現無法完成任務。
-2. **自動開發**: 模型呼叫 `delegate_to_mechanic` 進行發包（Supervisor 立即恢復反應）。
-3. **背景作業**: 背景技工建立專屬 Session 進行開發與自我修正。
-4. **主動回報**: 完工後自動合成 `SYSTEM` 事件注入 Supervisor Session，主助理主動向使用者推播「人話」報告。
-5. **熱重載**: 系統自動熱重載新工具。
-6. **回饋碼庫 🚧 (規劃中)**: 模型呼叫 `submit_tool_pr` 提交 PR 給人類審核。
+| 設定 | 成功傳送 |
+|---|---|
+| 修正前 | 0 / 8 |
+| 只有「檢查、改正」 | 10 / 10，每次都是先填錯、改正後成功 |
+| 再加上「不重複犯錯」 | 10 / 10，每次第一次呼叫就成功 |
 
-## 🧠 記憶系統架構
+樣本少，而且只測了按鈕這一個工具。格式正確但內容是模型自己編的參數（例如沒說時間卻填了 18:00），這個機制檢查不出來。
 
-```
-使用者偏好/事實
-      │
-      ▼
-local_memory.json  ←──  local_memory tool (type: fact)
-      │
-      │   事件摘要/工作紀錄
-      │         │
-      │         ▼
-      │   event_log.json  ←──  local_memory tool (type: event)
-      │         │ (自動清理: 50筆 / 7天)
-      │         │
-      └───────── 兩者於每輪對話前讀取，注入 system_prompt (mode=replace)
-                 ↓
-              Orchestrator → Copilot SDK
-                 (User Message 僅含純粹對話，不累積 Context)
+助理還不能從對話紀錄找出常失敗的工具並提出修改，這屬於 [issue #3](https://github.com/DinoChang0926/my-assistant/issues/3)。
+
+## 對話檢視
+
+在瀏覽器開啟 `http://127.0.0.1:8081/inspect`（本機直接執行時是 `8000`），可以看到每一則訊息的處理過程：
+
+- 你說的話與助理的回覆
+- 每次呼叫模型的結果、token 數與耗時，包含回傳空白的那幾次
+- 每個工具收到的參數、回傳的結果，以及失敗的原因
+- 整輪失敗的對話，例如逾時或連不上模型
+
+勾選「只看有問題的」可以直接找到失敗的那幾則。頁面每 5 秒更新，只讀取資料，不會修改對話。同樣的內容也能從 `GET /turns` 取得 JSON。
+
+「系統 log」分頁顯示主程式這次啟動後最近 5,000 筆 log，可以只看警告和錯誤，或搜尋文字。在對話中按「看這段時間的系統 log」，會直接列出處理那則訊息時的 log。
+
+- 這些 log 保存在記憶體，重新啟動就會清空。更早的在 `storage/debug.log`。
+- 設定中的 Telegram Token 與模型 API 金鑰會遮蔽。
+- 工具伺服器是另一個行程，它的輸出和網頁存取紀錄只在終端機看得到：`docker compose logs`。
+
+## 工具
+
+| 工具 | 執行位置 | 說明 |
+|---|---|---|
+| `web_search` | MCP | 以 DuckDuckGo 搜尋 |
+| `url_fetcher` | MCP | 讀取網頁內容，不能連到內部網路 |
+| `google_auth`、`google_calendar` | MCP | Google 授權與行事曆 |
+| `schedule_reminder` | MCP | 單次、每日、每週、每年提醒，由 Telegram 送出 |
+| `local_memory` | MCP | 讀寫長期事實與事件 |
+| `secret_manager_store`、`_check`、`_delete` | MCP | 憑證存放於作業系統的憑證管理員，容器內則使用加密檔案。`_check` 只回報有沒有存 |
+| `log_reader` | MCP | 查詢執行紀錄與事件紀錄，可取摘要或原文 |
+| `send_telegram_buttons` | 主程式 | 傳送選項按鈕（僅限 Telegram 對話） |
+| `make_tool`、`choose_tool_version` | 主程式 | 製作或修改自製工具、選擇要用的版本。只有開啟自製工具時才有 |
+
+要使用行事曆，先授權一次：
+
+1. 在 Google Cloud 建立「電腦版應用程式」的 OAuth 用戶端，把下載的 JSON 檔傳給 Telegram 機器人
+2. 請助理提供行事曆的授權連結，開啟後同意授權
+3. 最後的頁面會打不開，這是正常的；把網址列的完整網址貼回給助理
+
+行事曆功能還沒有用真實的 Google 帳號走完整個流程。
+
+需要用到對話本身（例如傳送按鈕）的工具放在 `src/tools/static/`，其餘放在 `my-tools/atomic/`。
+
+## 自製工具
+
+缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話仍由本機模型處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
+
+預設關閉。在 `.env` 設定後，用 `docker compose up --build` 重新建置：
+
+```bash
+COMPOSE_PROFILES=self-made-tools
+CODING_AGENT=claude
+# 二選一
+CLAUDE_CODE_OAUTH_TOKEN=   # 執行 claude setup-token 取得，使用你自己的 Claude 訂閱
+ANTHROPIC_API_KEY=         # 依用量計費
 ```
 
-## 🧩 代理人邏輯鏈 (Agent Logic Chain)
+兩個都填時只使用 token，避免意外產生 API 費用。訂閱的登入只適合本人自用；要提供給別人使用時請改用 API key，並以 Anthropic 的條款為準。
 
-下圖展示了從接收訊息到完成任務的完整處理流程：
+接著在 Telegram 說「做一個工具……」，最好附上一兩個例子。
 
 ```mermaid
-graph TD
-    A[感知層 Perception] -->|AgentEvent| B[網關 Gateway]
-    B -->|1. Route| C[意圖路由器 Router]
-    C -->|RouteConfig| D[大腦層 Orchestrator]
-    
-    subgraph Execution_Loop [大腦執行循環]
-        D -->|2. Index Lookup| E[查找文字工具索引 Catalog]
-        E -->|3. Context Injection| F[記憶壓縮注入 System Prompt]
-        F -->|4. Get Session| G[Session Manager / SDK]
-        G -->|5. send_and_wait| H{模型決策}
-        H -->|Tool Call| I[呼叫技能工具]
-        I -->|Tool Result| H
-        H -->|Assistant Message| K[串流回傳使用者]
+sequenceDiagram
+    actor User as 你
+    participant Main as 主程式
+    participant Writer as Claude（寫程式的對話）
+    participant Examiner as Claude（出題的對話）
+    participant Sandbox as 隔離環境
+    User->>Main: 做一個工具……
+    Main->>Writer: 你的要求
+    opt 要求有兩種以上的解讀
+        Writer-->>User: 用按鈕問你，也可以用文字回答
+        User-->>Writer: 你的決定
     end
-    
-    I -->|5. Auto-Persist| J2[更新事件紀錄 event_log.json]
-    J2 --> K2[工作階段結束 / 等待下一次輸入]
+    Writer-->>User: 規則、做法、例子（由主程式轉達）
+    User->>Main: 核准
+    Main->>Examiner: 要求與規則，不含做法
+    Examiner-->>Main: 題目與答案
+    loop 最多 3 版，直到你的例子全對（你做決定後重新計算）
+        Main->>Writer: 寫程式，或附上實際的錯誤重寫
+        Writer-->>Main: 程式
+        Main->>Sandbox: 執行你的例子
+        Sandbox-->>Main: 實際結果
+    end
+    Main->>Sandbox: 執行獨立出的題目
+    Sandbox-->>Main: 實際結果
+    opt 程式和題目，或和舊版確認過的答案不同
+        Main-->>User: 列出兩邊的答案，請你判斷
+        User-->>Main: 哪一邊對，或這題不算
+        Note over Main,Writer: 程式不對的話，回到上面的步驟重寫，再重新比對
+    end
+    Main-->>User: 每一題的實際結果與完整程式
+    User->>Main: 啟用
+    Note over User,Main: 下一句話就能使用
 ```
 
-### 流程說明
+- **結果說了算**：給你看的結果都來自隔離環境的實際執行，不採信模型自己說測試過。
+- **出題和寫程式分開**：兩段對話互相看不到。規則有兩種讀法時，兩邊的答案會不同，這時停下來問你，而不是由程式猜哪邊對。
+- **模型不能核准**：按鈕帶有隨機代碼，由程式直接處理，不經過任何模型。核准只對你看到的內容有效，內容變了就失效；內容沒有完整傳到你手上時，不會出現核准的按鈕。
+- **文字只能說明或要求調整**：先按「用文字說明」，下一則訊息就會交給製作流程。調整後會重新提出規格，之前的核准作廢。
+- **修改時沿用確認過的例子**：使用中的版本確認過的例子，新版也要跑一遍。答案相同就繼續算數；不同時列出新舊答案問你，因為可能是這次修改的目的，也可能是改壞了。參數不同而不能再用的例子，規格裡會寫明有幾個。途中換了使用中的版本時，會重新取得例子，請你再確認一次規格。
+- **可以退回**：每個版本都保留，新版啟用前舊版照常使用。說「把某工具換回舊版」就能選擇版本或停用。
 
-  1. **實質異步發包 (Non-Blocking Dispatch)**：
-     Supervisor 認定需要開發新工具時，使用 `delegate_to_mechanic` 工具建立背景任務（利用 `asyncio.create_task` **並將任務紀錄寫入 class 屬性**，以徹底隔離主執行緒的 `Event Loop` 並避免其被 GC 回收或阻塞）。主對話框瞬間解鎖，並自動回覆「已發包」。
-  2. **SDK send_and_wait 極限護盾 (Timeout Safeguard)**：
-     主循環的 `Orchestrator` 使用 SDK 原生 `send_and_wait()` 統一處理發送與等待：
-     - **120 秒**作為整體回應極限，逾時自動回傳逾時訊息。
-   - 管線異常 (OSError/BrokenPipeError) 會先進行 Session 保護與降級重試；Supervisor 不會因 idle timeout 被強制重建。
-  3. **背景衝刺與主動推播 (Background Execution & Injection)**：
-     背景工程師在獨立 Workspace (`internal_mechanic_workspace`) 開發完畢後，會「合成一個系統事件 (AgentEvent)」並重新呼叫 Supervisor 所在的使用者 Session。
-  4. **自然對話完工通知 (Humanized Push Notification)**：
-     Supervisor 收到注射進來的系統完工通知後，會以自然口吻產生總結報告，並透過 `status_callback` 直接將內容**推播回 Telegram**。使用者完全無需主動輪詢即可收到完工通知與操作指引。
-  5. **意圖路由 (Routing)**：判斷使用者意圖並選取最適模型與初始 System Prompt。
-  6. **記憶注入 (Context Injection)**：在每一輪對話開始前，將「長期事實 (Facts)」與「近期事件 (Events)」動態合併至 System Prompt 中。
-  7. **會話管理 (Session Management)**：`SessionManager` 使用 SDK session_id（格式 `{user_id}_{role_id}`）作為唯一識別，優先嘗試 `resume_session` 恢復歷史，失敗時自動建立新 Session。Session 設定啟用 `streaming: True` 並封鎖高危原生工具。
-  8. **遞迴調用 (Reasoning Loop)**：模型根據目前的 Context 決定是要直接回覆，還是需要呼叫工具（如網頁搜尋、寫入記憶）。
-  9. **自我持久化 (Persistence)**：對話結束後，系統自動摘要本次互動的核心內容並寫入 `event_log.json`。
+整個過程在背景進行，期間可以照常對話，一次只做一個工具。製作到一半服務突然中斷時，重新啟動後會通知你；規格已經核准的話，按一下就能重試。每一步的內容存在 `storage/self_made_tools/jobs/`，也能從 `GET /self-made-tools` 讀取。通知只會傳到 Telegram：從 API 要求或回答時，後續進度要自己到這個位址查看。做出來的工具不能連網、不能讀寫檔案，也不會記得上一次的呼叫。
 
----
+製作工具時，你的要求、決定、例子和測試結果會送到 Anthropic；其他對話、記憶與憑證不會。Claude 以不含任何工具的模式執行，只能回答，不能讀檔或執行指令，也拿不到助理的其他金鑰。
 
-## 🗺️ 後續計畫 (Roadmap)
+### 實測
 
-### 工具伺服器模組化（Single-Container MCP Architecture）🔜
+用 Claude Sonnet 製作三個工具（算字數、羅馬數字、IBAN 檢查）各 3 次，使用者由腳本扮演：
 
-> **背景**：隨著動態工具數量增長（50+），將工具 Schema 全部注入 Session 會造成 Token 壓力。計畫將工具層重構為 [MCP（Model Context Protocol）](https://modelcontextprotocol.io/) 相容的獨立模組，但**維持單一 Docker 容器部署**，避免跨容器網路的額外複雜度。
+- 9 次都在第一版完成，每次 35 到 83 秒，不含人回答問題的時間。
+- 用製作過程沒出現過的 10 到 12 個輸入檢查，算字數以外全部正確。算字數的「A1 路」和標準答案不同：Claude 每次都先問了英文和數字黏在一起怎麼算，腳本選了另一種算法。
+- 把 11 種寫錯的程式拿去考這些獨立題目，每一種都被抓到，其中兩種是使用者的例子抓不到的。
 
-**目標架構（單容器 · 雙進程）**：
+樣本少，而且都是規則明確的小工具。9 次都沒有遇到「寫錯後重寫」和「兩邊答案不同」，這兩段目前只有自動測試驗證過。
 
+### 換成其他命令列程式
+
+製作流程只依賴 `CodingAgent` 介面。要支援另一個程式：
+
+1. 繼承 `src/llm/cli_agent.py` 的 `CliAgent`，實作 `_command`（執行什麼指令）與 `_read`（怎麼讀輸出）。逾時、環境變數過濾與格式檢查已經包含在內。
+2. 在 `src/main.py` 的 `_coding_agent` 加入名稱。
+3. 在 `docker/install_coding_agent.sh` 加入安裝方式。
+
+該程式必須能從標準輸入讀取要求，並且能接續先前的對話。
+
+### 隔離環境
+
+模型寫的程式不能信任，所以只在另一個容器 `sandbox` 裡執行：
+
+| 防的是什麼 | 做法 |
+|---|---|
+| 連上網路、主程式或家中其他設備 | 容器沒有網路，主程式只透過一個共用的 socket 檔案和它通訊 |
+| 讀到金鑰與使用者資料 | 容器沒有掛載 `.env` 和 `storage/`，也沒有任何環境變數交給工具 |
+| 取得更高權限 | 工具以沒有權限的帳號執行，每次都換一個；主程式沒有 Docker 的控制權 |
+| 留下東西影響下一次 | 沒有任何可寫入的位置，不能開子程序；萬一有程序殘留，整個容器重新啟動 |
+| 拖垮電腦 | 執行 5 秒、CPU 3 秒、記憶體 256 MB、輸出 256 KB，超過就停止 |
+| 偽造結果 | 工具可以謊報自己的結果，但比對答案在主程式進行，隔離環境不知道正確答案 |
+
+它和其他容器一樣共用作業系統核心，擋不住核心本身的漏洞。
+
+`tests/sandbox` 以正式的設定啟動隔離環境並實際攻擊它。網路、權限、寫入位置與各項上限逐一拿掉後，對應的測試確實會失敗。
+
+## 記憶
+
+| 檔案（`storage/`） | 內容 | 範圍 |
+|---|---|---|
+| `conversations/*.jsonl` | 每行一個回合，包含每一步的結果 | 單一對話 |
+| `local_memory.json` | 長期事實、備忘錄、提醒 | 所有對話共用 |
+| `event_log.json` | 近期對話摘要，保留 50 筆、7 天 | 所有對話共用 |
+
+長期事實與其他對話的近期事件會截短後放進 system prompt。長期記憶不分使用者，這個專案的設計是一個人使用。
+
+## 設計取捨
+
+| 決定 | 原因 | 代價 |
+|---|---|---|
+| 自己寫對話迴圈，不用 agent SDK | 先前使用的 SDK 由它保管對話紀錄與工具清單，設定後無法更換工具，也只能使用指定的模型 | 重試、上下文長度、錯誤處理都要自己負責 |
+| 在送出前自行裁切對話 | Ollama 超過長度時靜默丟棄訊息。實測送出約 13,000 字，模型只收到 43 個 token | 長度是估算值，刻意高估，會少用一部分上下文 |
+| 工具直接提供給模型，不透過統一的轉接工具 | 小樣本實測中，直接提供 4 次全部成功，透過轉接工具 5 次有 2 次回傳空白 | 工具越多，佔用的上下文越多 |
+| 每次 MCP 操作各自建立連線 | 伺服器重新啟動後自動恢復，不需要重新連線的邏輯 | 每次多一次本機連線的時間 |
+| 模型回傳空白時再問一次 | 小模型會在沒有錯誤的情況下回傳空白 | 發生時多一次模型呼叫 |
+| `storage/` 的 JSON 檔上鎖後整檔替換，讀不懂就拒絕寫入 | 主程式與工具伺服器會同時修改同一個檔案；實測未上鎖時，30 筆同時寫入只留下 1 筆 | 檔案損壞時需要人工修復，期間不能新增記憶 |
+| 憑證存入後不提供給模型 | 模型拿到的內容可能經由按鈕、記憶或網址流出，提示詞與事後遮蔽都擋不住 | 助理不能唸出忘記的密碼；需要憑證的工具要自己在程式中讀取 |
+| 自製工具在另一個容器執行，每次呼叫都是新的行程 | 模型寫的程式不能信任；同一個行程內的限制都能被 Python 程式自己繞過 | 每次呼叫多約 0.1 秒；工具不能連網、不能存檔 |
+| 提醒因網路問題沒送出時，每分鐘重試 | 標成已送出的話，使用者永遠不會知道漏了一則 | 已送達但回應逾時或標記寫入失敗時，可能收到重複的提醒 |
+
+## 已知限制
+
+- **小模型可能謊報完成**：要求助理做它沒有工具的事（例如寄信）時，Qwen3 8B 有時會回答「已寄出」。在提示詞中明確禁止後，3 次實測仍出現 1 次。`/chat` 回應的 `tool_calls` 列出實際執行過的工具，以它為準。
+- **存入當下的密碼會經過模型**：使用者用對話存密碼時，模型看得到那則訊息。遮蔽只涵蓋存入的那一輪；如果密碼在更早的訊息中就說出來（例如助理先反問帳號），那則訊息會以原文留在對話與事件紀錄，之後的對話也可能帶到。比較敏感的憑證請改用環境變數 `CREDENTIAL_{服務}_{帳號}`。
+- **失敗的回合可能缺少內容**：失敗時還不知道哪個字是密碼，所以只要訊息提到密碼、憑證或金鑰，就只保存步驟，不保存內容。
+- **網頁內容可能影響模型**：助理讀取的網頁若藏有指令，模型可能照做。它不能讀取存好的憑證或內部網路，但仍可能把記憶的內容帶到外部網址，也可能在記憶裡存入一小段指令，影響之後的對話。
+- **部分網站讀不到**：助理讀取網頁時會表明自己是程式。有些網站會因此拒絕，例如實測維基百科回應 403。
+- **製作工具時長時間斷線**：按鈕試 3 次都傳不到 Telegram 時不會再補送，要從 `GET /self-made-tools` 找到問題並回答，或重新要求一次。
+- **本機的其他網頁可以呼叫 API**：API 擋掉外部網站的請求，但不擋 `localhost` 其他連接埠上的網頁。
+
+## 測試
+
+```bash
+pip install pytest pytest-asyncio
+pytest
 ```
-┌─────────────────── Docker Container ───────────────────┐
-│                                                        │
-│  ┌──────────────────────┐   stdio                      │
-│  │  assistant-brain     │◄══════════════►┐             │
-│  │  (主進程)            │                │             │
-│  │  ├─ FastAPI Server   │   ┌────────────┴───────────┐ │
-│  │  ├─ Orchestrator     │   │  my-tools (子進程)     │ │
-│  │  ├─ SessionManager   │   │  MCP Server (stdio)    │ │
-│  │  ├─ Telegram Bot     │   │  ├─ Atomic Tools       │ │
-│  │  └─ Router           │   │  └─ @define_tool       │ │
-│  └──────────────────────┘   └────────────────────────┘ │
-│                                                        │
-└─────────────────────────────────────────────────────────┘
+
+測試以預先寫好的回覆取代模型，MCP 連線則使用測試中啟動的真實伺服器。`tests/sandbox` 需要 Docker，上面的指令會略過它，要另外執行：
+
+```bash
+docker compose -f tests/sandbox/docker-compose.yml run --build --rm tests
+docker compose -f tests/sandbox/docker-compose.yml down -v
 ```
 
-**演化路徑**：
+依賴宣告在 `pyproject.toml` 與 `my-tools/pyproject.toml`。修改後以 `requirements.txt` 開頭的指令重新鎖定版本。
 
-| 階段 | 里程碑 | 工具位置 | 載入方式 | 改動範圍 |
-|---|---|---|---|---|
-| **Phase 0~2** | ✅ 已廢棄 | `storage/dynamic_tools/` + `my-tools/atomic/` | Python import + Subprocess | 過渡期架構 |
-| **Phase 3<br>MCP stdio** | ✅ 已完成 | `my-tools/` 暴露 MCP stdio Server | SDK Session 原生 `mcp_servers` 設定 | 新增 `server.py`，完成路徑解析。<br>`ToolRegistry` 大幅弱化，僅保留元技能。 |
+## 疑難排解
 
-### GitOps PR 工作流 🚧 (規劃中)
-
-- Agent 可透過閱讀原始碼了解現有的 MCP 工具實作。
-- 需要擴充工具時，Agent 將修改 `my-tools/atomic/` 下的對應腳本。
-- 自動建立 GitHub Branch 並發起 PR。
-- 實現 **Human-in-the-loop** 的代碼審核，正式合併後才部署至生產環境。
-- 搭配 Monorepo 結構，確保所有變更皆可追溯與重現。
-
----
-Developed with ❤️ for AI Agent research.
+- **「無法連線到模型服務」**：確認 Ollama 正在執行，且 `LLM_BASE_URL` 正確。Ollama 裝在 WSL 時，WSL 停止後它也會跟著停止。
+- **「模型服務回傳 404」**：還沒有建立 `LLM_MODEL` 指定的模型，見「準備模型」。
+- **助理忘記前面的對話**：用 `ollama ps` 確認 `CONTEXT` 不小於 `LLM_CONTEXT_TOKENS`。
+- **外部工具不能用**：呼叫 `/skills` 查看 `unavailable_sources`，並在 `storage/debug.log` 搜尋 `[MCP]`。
+- **想知道助理為什麼那樣回答**：開啟[對話檢視](#對話檢視)，展開那一則訊息。
+- **查詢一則訊息用了哪些工具**：在 `storage/debug.log` 搜尋 `[Tool]`，或看 `/chat` 回應的 `tool_calls`。
+- **Telegram 回覆「只提供給指定的使用者」**：把回覆中的編號填進 `TELEGRAM_ALLOWED_USER_IDS` 後重新啟動。
+- **「憑證檔無法解密」**：`SECRET_MASTER_KEY` 和當初儲存時不同。換回原本的值；找不回來時，移走 `storage/.secrets.enc` 後重新儲存憑證。
+- **檢查工具能否載入**：執行 `python scripts/diagnose_tools.py`。

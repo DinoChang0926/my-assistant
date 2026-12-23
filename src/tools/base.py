@@ -7,7 +7,7 @@ class BaseTool(AbstractTool, ABC):
 
     @property
     def category(self) -> str:
-        """Category to group tools (e.g., 'system', 'finance', 'task_control')."""
+        """Category to group tools (e.g., 'telegram_ui')."""
         return "general"
     
     @property
@@ -29,11 +29,3 @@ class BaseTool(AbstractTool, ABC):
     async def execute(self, **kwargs) -> dict:
         pass
 
-    def to_schema(self) -> dict:
-        """Convert tool definition to GitHub Copilot SDK compatible schema."""
-        return {
-            "name": self.name,
-            "category": self.category,
-            "description": self.description,
-            "parameters": self.parameters
-        }

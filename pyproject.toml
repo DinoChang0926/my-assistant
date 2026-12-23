@@ -1,38 +1,28 @@
 [project]
 name = "my-assistant"
-version = "0.1.0"
-description = "AI Agent Modular Monolith - FastAPI + Telegram Bot + Copilot SDK"
+version = "0.2.0"
+description = "Self-hosted AI assistant: FastAPI, Telegram, MCP tools and a swappable model backend"
 requires-python = ">=3.11"
+# Dependencies of the MCP tools are declared in my-tools/pyproject.toml.
+# requirements.txt locks both files together; see the header of that file.
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
+    "httpx>=0.27.0",
+    "mcp>=1.20.0,<2",
+    "jsonschema>=4.20.0",
     "python-telegram-bot>=21.0",
-    "github-copilot-sdk>=0.1.13",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
-    "python-dotenv>=1.0.0",
-    "PyGithub>=2.0",
-    "google-api-python-client>=2.0",
-    "google-auth-httplib2>=0.1.0",
-    "google-auth-oauthlib>=1.0.0",
-    "yfinance>=0.2.0",
-    "beautifulsoup4>=4.0",
-    "duckduckgo-search>=6.0",
     "keyring>=25.0.0",
     "cryptography>=43.0.0",
-    "requests>=2.31.0",
-    "pandas>=2.0.0",
-    "numpy>=1.26.0",
-    "ta>=0.10.2",
-    "matplotlib>=3.8.0",
-    "mplfinance>=0.12.10b0"
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
-    "httpx>=0.27.0",  # For FastAPI testing
 ]
 
 [build-system]
@@ -42,6 +32,7 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = [".", "my-tools"]
 
 [tool.setuptools.packages.find]
 where = ["."]
