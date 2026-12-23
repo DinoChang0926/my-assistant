@@ -1,7 +1,7 @@
 """Makes new tools, one step after the other. The program decides the order; the coding agent only does the current step.
 
     propose -> [questions to the user] -> [approval] -> exam, by a separate conversation -> write, run, correct
-    -> [the user judges where program and exam differ] -> [approval of the real results] -> in use
+    -> [the user judges where the program differs from the exam or the version in use] -> [approval of the real results] -> in use
 
 What the agent says about its own program counts for nothing: every result shown to the user comes from the sandbox.
 """
@@ -18,9 +18,9 @@ from src.evolution.approvals import BY_TEXT, Questions
 from src.evolution.assignments import (
     EXAM_FORM, PROGRAM_FORM, PROPOSAL_FORM, ask_for_exam, ask_for_program, ask_for_proposal, tell_answers, tell_change, tell_failures,
 )
-from src.evolution.checks import problem_of_exam, problem_of_program, problem_of_proposal, same_value, to_json
+from src.evolution.checks import fits, problem_of_exam, problem_of_program, problem_of_proposal, same_value, to_json
 from src.evolution.messages import (
-    describe_dispute, describe_failures, describe_proposal, describe_question, describe_results, is_right,
+    describe_changed_answer, describe_dispute, describe_failures, describe_proposal, describe_question, describe_results, is_right,
 )
 from src.evolution.sandbox import Sandbox, SandboxUnavailable
 from src.evolution.store import ToolStore, now
@@ -36,12 +36,13 @@ _VERSIONS_OFFERED = 6
 _JOBS_CHECKED = 50
 _SENDING_ATTEMPTS, _SENDING_PAUSE_SECONDS = 3, 2
 # What the user sees and decides on. An approval only counts for exactly this content
-_CONTENT_FIELDS = ("tool", "known", "exam", "source", "questions", "disputed")
+_CONTENT_FIELDS = ("tool", "replaces", "known", "earlier", "unusable", "exam", "source", "questions", "disputed")
 
 SEEN_THROUGH_API = "告訴使用者：這個對話收不到通知，進度和要回答的問題請從 GET /self-made-tools 查看。"
 _BUSY = "正在製作另一個工具，請等它完成。"
 _EXPIRED = "這個問題已經失效，可能回答過了，或內容後來有變動。"
 _PROGRAM_IS_RIGHT, _EXAM_IS_RIGHT, _LEAVE_OUT = "程式對", "出題對", "這題不算"
+_NEW_IS_RIGHT, _EARLIER_IS_RIGHT = "新答案對", "舊答案對"
 
 
 class WorkshopError(Exception):
@@ -129,12 +130,17 @@ class Workshop:
         await self._log(job, "使用者的回答", f"{question['text']}\n{choice}")
         if action["kind"] == "unclear":
             return self._settle_question(job, job["questions"][0]["options"][option], notify)
+        about_the_program = action["kind"] == "disputed" or (action["kind"] == "enable" and option == 0)
+        if about_the_program and await self._is_outdated(job):
+            self._begin(job, self._renew_approval(job, notify), notify)
+            return "使用中的版本已經換過，所以還沒有套用。會請你再確認一次規格。"
         if action["kind"] == "disputed":
             return self._settle_dispute(job, choice, notify)
         if option != 0:
             job["status"] = "declined"
             await self._save(job)
-            return "好，這個工具不做了。"
+            in_use = await self._in_use(job["tool"]["name"])
+            return f"好，不改了。{in_use['name']} 繼續使用第 {in_use['version']} 版。" if in_use else "好，這個工具不做了。"
         if action["kind"] == "specification":
             job["specification_approved"] = now()
             self._begin(job, self._build(job, notify), notify)
@@ -189,7 +195,9 @@ class Workshop:
             [*(f"第 {number} 版" for number in versions), "停用"],
             {"kind": "choose_version", "name": name, "versions": [*versions, None]},
         )
-        return "已傳送按鈕，等待使用者選擇。" if context.status_callback else f"問題已經準備好。{SEEN_THROUGH_API}"
+        if context.status_callback is None:
+            return f"問題已經準備好。{SEEN_THROUGH_API}"
+        return "已傳送按鈕，還沒有改變。不要列出選項，只要回覆使用者：「請按上面的按鈕選擇。」"
 
     def pending_questions(self) -> dict:
         return self._questions.pending()
@@ -224,9 +232,11 @@ class Workshop:
         """An answer the user decided on is as good as an example of the user."""
         item = job.pop("disputed")
         job["versions_written"] = 0
-        job["exam"] = [case for case in job["exam"] if not same_value(case["arguments"], item["arguments"])]
+        job["exam"] = [case for case in job["exam"] if not _is_among(case, [item])]
+        # Leaving out a question of the exam does not take back what the user confirmed for the same input
+        job["earlier"] = [case for case in job["earlier"] if not _is_among(case, [item], with_answer=choice == _LEAVE_OUT)]
         if choice != _LEAVE_OUT:
-            right = item["result"] if choice == _PROGRAM_IS_RIGHT else item["expected"]
+            right = item["result"] if choice in (_PROGRAM_IS_RIGHT, _NEW_IS_RIGHT) else item["expected"]
             job["known"].append({"arguments": item["arguments"], "expected": right})
             job["decisions"].append({"question": f"輸入 {to_json(item['arguments'])} 的答案：", "answer": to_json(right)})
         self._begin(job, self._compare(job, notify), notify)
@@ -257,9 +267,39 @@ class Workshop:
             await self._ask_next_question(job, notify)
             return
         job.update(tool=found["tool"], known=found["tool"].pop("examples"))
+        await self._ask_for_approval(job, notify)
+
+    async def _ask_for_approval(self, job: dict, notify: Optional[StatusCallback], reason: str = "") -> None:
+        await self._take_over_examples(job)
         await self._ask_about(
-            job, notify, "specification", describe_proposal(job), "規則和做法都對嗎？核准後才會開始寫程式。", ["核准", BY_TEXT, "不要做"],
+            job, notify, "specification", reason + describe_proposal(job), "規則和做法都對嗎？核准後才會開始寫程式。", ["核准", BY_TEXT, "不要做"],
         )
+
+    async def _is_outdated(self, job: dict) -> bool:
+        """Another version is in use than the one this was made to replace. Also true for work from before this was recorded."""
+        return job.get("replaces", "unknown") != (await self._in_use(job["tool"]["name"])).get("version")
+
+    async def _renew_approval(self, job: dict, notify: Optional[StatusCallback]) -> None:
+        # The exam leaves out what the other version had confirmed
+        for field in ("exam", "disputed", "specification_approved"):
+            job.pop(field, None)
+        job["status"] = "preparing"
+        await self._ask_for_approval(job, notify, "使用中的版本和提出規格時不同，請再確認一次。\n\n")
+
+    async def _take_over_examples(self, job: dict) -> None:
+        """What the user confirmed for the version in use. Never mixed with the known answers while the tool is made:
+        a program that ignored the change gives the old answer too, which must not become a demand on the next one.
+        """
+        in_use = await self._in_use(job["tool"]["name"])
+        confirmed = in_use.get("known", [])
+        open_ones = [case for case in confirmed if not _is_among(case, job["known"])]
+        job["replaces"] = in_use.get("version")
+        job["known"] = [
+            {**_case(new), **{"before": old["expected"] for old in confirmed if _is_among(new, [old]) and not _is_among(new, [old], with_answer=True)}}
+            for new in job["known"]
+        ]
+        job["earlier"] = [case for case in open_ones if fits(case["arguments"], job["tool"]["parameters"])]
+        job["unusable"] = len(open_ones) - len(job["earlier"])
 
     async def _ask_next_question(self, job: dict, notify: Optional[StatusCallback]) -> None:
         letters = list("ABCD"[:len(job["questions"][0]["options"])])
@@ -268,16 +308,21 @@ class Workshop:
     # --- After the approval -----------------------------------------------
 
     async def _build(self, job: dict, notify: Optional[StatusCallback]) -> None:
+        if await self._is_outdated(job):
+            await self._renew_approval(job, notify)
+            return
         job.update(status="building", versions_written=0)
         await self._save(job)
         tool = job["tool"]
         if "exam" not in job:
             # A new conversation, so it does not know how the other one understood the request
             answer = await self._ask_agent(job, "出題", ask_for_exam(job), EXAM_FORM, lambda content: problem_of_exam(content["cases"], tool), None)
-            known = [case["arguments"] for case in job["known"]]
-            job["exam"] = [case for case in answer.content["cases"] if not any(same_value(case["arguments"], other) for other in known)]
-        in_use = {own["name"]: own["source"] for own in await asyncio.to_thread(self._store.enabled_tools)}
-        await self._write(job, ask_for_program(job, in_use.get(tool["name"], "")))
+            # A different answer than the version in use stays: it shows a program that ignored the change
+            job["exam"] = [
+                case for case in answer.content["cases"]
+                if not _is_among(case, job["known"]) and not _is_among(case, job["earlier"], with_answer=True)
+            ]
+        await self._write(job, ask_for_program(job, (await self._in_use(tool["name"])).get("source", "")))
         await self._compare(job, notify)
 
     async def _write(self, job: dict, message: str, failures: tuple[dict, ...] | list[dict] = ()) -> None:
@@ -303,6 +348,16 @@ class Workshop:
         """Differences go to the user one by one, because nobody else knows which side is right."""
         job["status"] = "building"
         await self._save(job)
+        earlier = await self._run_all(job, job["earlier"])
+        if earlier:
+            await self._log(job, "舊版確認過的例子", f"一致 {sum(map(is_right, earlier))}/{len(earlier)}")
+        if changed := next((item for item in earlier if not is_right(item)), None):
+            job["disputed"] = changed
+            choices = [_EARLIER_IS_RIGHT, _LEAVE_OUT, BY_TEXT]
+            if changed["error"] is None:
+                choices.insert(0, _NEW_IS_RIGHT)
+            await self._ask_about(job, notify, "disputed", describe_changed_answer(job), "哪一個答案才對？", choices)
+            return
         exam = await self._run_all(job, job["exam"])
         disputed = [item for item in exam if not is_right(item)]
         await self._log(job, "獨立出的題目", f"一致 {len(exam) - len(disputed)}/{len(exam)}")
@@ -318,11 +373,12 @@ class Workshop:
             await self._write(job, tell_failures(failures), failures)
             await self._compare(job, notify)
             return
-        job["results"] = [*known, *exam]
+        job["results"] = [*known, *earlier, *exam]
         await self._offer(job, notify)
 
     async def _offer(self, job: dict, notify: Optional[StatusCallback]) -> None:
-        version = {field: job[field] for field in ("request", "decisions", "known", "exam", "source", "specification_approved")}
+        version = {field: job[field] for field in ("request", "decisions", "exam", "source", "specification_approved")}
+        version["known"] = [_case(case) for case in job["known"] + job["earlier"]]
         job["version"] = await asyncio.to_thread(self._store.add_version, {**job["tool"], **version, "job": job["id"]})
         name = f"{job['tool']['name']} 第 {job['version']} 版"
         await self._ask_about(job, notify, "enable", describe_results(job), f"要啟用 {name}嗎？", ["啟用", BY_TEXT, "不要"])
@@ -336,6 +392,11 @@ class Workshop:
         return items
 
     # --- Shared -----------------------------------------------------------
+
+    async def _in_use(self, name: str) -> dict:
+        """The version of a tool that is in use, or an empty one."""
+        tools = await asyncio.to_thread(self._store.enabled_tools)
+        return next((tool for tool in tools if tool["name"] == name), {})
 
     async def _work(self, job: dict, step: str, message: str, form: dict, problem_of: Callable[[dict], str]) -> dict:
         """In the conversation that proposes and writes the tool."""
@@ -427,6 +488,15 @@ class Workshop:
 
     async def _save(self, job: dict) -> None:
         await asyncio.to_thread(self._store.save_job, job)
+
+
+def _case(item: dict) -> dict:
+    return {field: item[field] for field in ("arguments", "expected")}
+
+
+def _is_among(case: dict, others: list[dict], with_answer: bool = False) -> bool:
+    fields = ("arguments", "expected") if with_answer else ("arguments",)
+    return any(all(same_value(case[field], other[field]) for field in fields) for other in others)
 
 
 def _fingerprint(job: dict) -> str:
