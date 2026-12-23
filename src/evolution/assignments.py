@@ -56,7 +56,9 @@ PROGRAM_FORM = _form({"source": {**_TEXT, "description": "完整的 Python 程�
 
 
 def ask_for_proposal(request: str, own_tools: list[dict]) -> str:
-    existing = "\n".join(f"- {tool['name']}：{tool['description']}需求：{'；'.join(tool['requirements'])}" for tool in own_tools)
+    existing = "\n".join(
+        f"- {tool['name']}：{tool['description']}需求：{'；'.join(tool['requirements'])}\n  參數：{to_json(tool['parameters'])}" for tool in own_tools
+    )
     return (
         f"使用者的要求：\n{request}\n\n已經做好的工具：\n{existing or '沒有'}\n\n"
         "先不要寫程式。如果要求有兩種以上合理的解讀，而且會讓某些輸入得到不同的結果，就先問使用者，不要自己決定。"
@@ -64,6 +66,7 @@ def ask_for_proposal(request: str, own_tools: list[dict]) -> str:
         "沒有疑問時提出規格：requirements 一條一條寫清楚規則，包含不合理的輸入怎麼處理；"
         "由你補上、使用者沒有說過的規則，結尾標註「（我補充的）」。使用者要在手機上讀完再核准，所以每條一句話，相近的合併，不影響結果的不要寫。plan 用使用者看得懂的話說明做法。"
         "examples 只放使用者自己給過或確認過答案的例子，沒有就留空，不要自己編。"
+        "修改既有工具時沿用原本的參數，除非這次的要求一定要改；參數變了，使用者確認過的例子就不能再用。"
     )
 
 

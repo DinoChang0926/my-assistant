@@ -47,6 +47,7 @@ PROGRAMS = {
     program("right"): lambda n: n * 2,
     program("wrong"): lambda n: n,
     program("wrong_for_100"): lambda n: 0 if n == 100 else n * 2,
+    program("zero_from_12"): lambda n: 0 if n >= 12 else n * 2,
     program("broken_for_100"): lambda n: broken(n) if n == 100 else n * 2,
 }
 
@@ -627,6 +628,13 @@ class TestProblems:
         user.store.save_job(job)
         assert "失效" in await user.press("核准")
 
+    @pytest.mark.parametrize("field, value", [("earlier", [{"arguments": {"n": 4}, "expected": 9}]), ("unusable", 1), ("replaces", 7)])
+    async def test_an_approval_does_not_count_for_other_examples(self, chat, field, value):
+        user = chat()
+        await user.request()
+        user.store.save_job({**user.job, field: value})
+        assert "失效" in await user.press("核准")
+
 
 class TestVersions:
     async def test_a_change_is_a_new_version_and_the_old_one_stays_until_it_is_approved(self, chat):
@@ -640,9 +648,191 @@ class TestVersions:
         await user.press("啟用")
         assert user.store.enabled_tools()[0]["version"] == 2
 
-        await user.workshop.ask_version("double", ToolContext(CHAT, RoleRegistry.SUPERVISOR, user.notify))
+        assert "GET /self-made-tools" in await user.workshop.ask_version("double", ToolContext("api", RoleRegistry.SUPERVISOR))
+        told = await user.workshop.ask_version("double", ToolContext(CHAT, RoleRegistry.SUPERVISOR, user.notify))
+        assert "不要列出選項" in told
         await user.press("第 1 版")
         assert user.store.enabled_tools()[0]["source"] == "old program"
         await user.workshop.ask_version("double", ToolContext(CHAT, RoleRegistry.SUPERVISOR, user.notify))
         await user.press("停用")
         assert user.enabled == []
+
+
+class TestExamplesOfTheVersionInUse:
+    """The user confirmed them once. A change may alter them on purpose, so they are not simply enforced."""
+
+    CHANGE = {**TOOL, "examples": [], "requirements": ["回傳兩倍", "超過 50 回傳 0"]}
+
+    @staticmethod
+    def with_version(user, *known):
+        user.store.enable("double", user.store.add_version({**TOOL, "source": "old program", "known": list(known)}))
+
+    async def changed(self, chat, *programs, known, **options):
+        user = chat(*programs, **{"proposals": [{"tool": self.CHANGE}], **options})
+        self.with_version(user, *({"arguments": {"n": n}, "expected": expected} for n, expected in known))
+        await user.request("修改 double")
+        return user
+
+    async def test_they_are_shown_checked_and_kept_for_the_next_change(self, chat):
+        user = await self.changed(chat, known=[(3, 6), (4, 8)])
+        assert user.said('舊版確認過的例子，新版的答案不同時會問你：\n- {"n": 3} → 6\n- {"n": 4} → 8')
+        await user.press("核准")
+        assert user.said("確認過答案的例子 2 題") and user.said('{"n": 4} → 8（確認過）')
+        await user.press("啟用")
+        assert [case["arguments"]["n"] for case in user.store.enabled_tools()[0]["known"]] == [3, 4]
+        await user.request("再修改 double")
+        # The message before the buttons. Two jobs of the same second have no fixed order, so the record is not used
+        assert user.messages[-2].endswith("會問你：\n- {\"n\": 3} → 6\n- {\"n\": 4} → 8")
+
+    async def test_a_changed_answer_is_shown_and_can_be_what_the_user_wants(self, chat):
+        user = await self.changed(chat, "wrong_for_100", known=[(3, 6), (100, 200)], exams=[EXAM[:-1] + [case(15)]])
+        await user.press("核准")
+        assert user.buttons["options"] == ["新答案對", "舊答案對", "這題不算", BY_TEXT]
+        assert user.said('輸入：{"n": 100}\n新答案：0\n舊答案：200')
+        await user.press("新答案對")
+        assert user.buttons["options"][0] == "啟用" and len(user.agent.prompts("source")) == 1
+        await user.press("啟用")
+        assert {"arguments": {"n": 100}, "expected": 0} in user.store.enabled_tools()[0]["known"]
+
+    async def test_a_broken_answer_is_corrected(self, chat):
+        user = await self.changed(chat, "wrong_for_100", "right", known=[(100, 200)])
+        await user.press("核准")
+        await user.press("舊答案對")
+        assert "應該得到：200" in user.agent.prompts("source")[1]
+        assert user.buttons["options"][0] == "啟用" and user.job["source"] == program("right")
+
+    async def test_every_changed_answer_is_asked_about(self, chat):
+        user = await self.changed(chat, "wrong", known=[(3, 6), (4, 8)], exams=[[case(n, n) for n in range(10, 16)]])
+        await user.press("核准")
+        await user.press("這題不算")
+        assert user.said("新答案：3") and user.said("新答案：4")
+        await user.press("新答案對")
+        assert user.buttons["options"][0] == "啟用"
+        await user.press("啟用")
+        assert user.store.enabled_tools()[0]["known"] == [{"arguments": {"n": 4}, "expected": 4}]
+
+    async def test_a_crash_is_not_a_new_answer(self, chat):
+        user = await self.changed(chat, "broken_for_100", known=[(100, 200)])
+        await user.press("核准")
+        assert user.buttons["options"] == ["舊答案對", "這題不算", BY_TEXT]
+
+    async def test_a_new_example_replaces_the_earlier_one(self, chat):
+        changed = {**self.CHANGE, "examples": [{"arguments": {"n": 100}, "expected": 0}]}
+        user = await self.changed(chat, "wrong_for_100", known=[(100, 200)], proposals=[{"tool": changed}], exams=[EXAM[:-1] + [case(15)]])
+        assert user.job["earlier"] == [] and user.said('{"n": 100} → 0（舊版是 200）')
+        await user.press("核准")
+        assert user.buttons["options"][0] == "啟用"
+        await user.press("啟用")
+        assert user.store.enabled_tools()[0]["known"] == [{"arguments": {"n": 100}, "expected": 0}]
+
+    async def test_a_program_that_ignored_the_change_does_not_make_them_a_demand(self, chat):
+        """The first program gives the old answer for 100. The next one is right and must not be refused for it."""
+        user = await self.changed(chat, "right", "zero_from_12", known=[(100, 200)], exams=[[*(case(n) for n in range(5, 10)), case(12, 0)]])
+        await user.press("核准")
+        await user.press("出題對")
+        assert user.said("新答案：0\n舊答案：200") and len(user.agent.prompts("source")) == 2
+        await user.press("新答案對")
+        assert user.buttons["options"][0] == "啟用"
+
+    async def test_another_version_in_use_needs_a_new_approval(self, chat):
+        user = await self.changed(chat, known=[(3, 6)])
+        self.with_version(user, {"arguments": {"n": 7}, "expected": 14})
+        await user.press("核准")
+        assert user.buttons["options"][0] == "核准" and not user.agent.prompts("source")
+        assert user.messages[-2].startswith("使用中的版本和提出規格時不同") and '{"n": 7} → 14' in user.messages[-2]
+        await user.press("核准")
+        assert user.buttons["options"][0] == "啟用" and [item["arguments"]["n"] for item in user.job["results"]][0] == 7
+
+    async def test_leaving_out_a_question_keeps_what_was_confirmed(self, chat):
+        user = await self.changed(chat, known=[(100, 200)], exams=[EXAM[:-1] + [case(100, 0)]])
+        await user.press("核准")
+        assert user.said("出題的一方認為：0") and user.said("你在舊版確認過：200")
+        await user.press("這題不算")
+        await user.press("啟用")
+        assert user.store.enabled_tools()[0]["known"] == [{"arguments": {"n": 100}, "expected": 200}]
+
+    @pytest.mark.parametrize("writes, answer", [("right", "啟用"), ("wrong_for_100", "新答案對"), ("wrong_for_100", "這題不算")])
+    async def test_a_version_changed_before_the_last_answer_is_noticed(self, chat, writes, answer):
+        user = await self.changed(chat, writes, known=[(100, 200)])
+        await user.press("核准")
+        self.with_version(user, {"arguments": {"n": 7}, "expected": 14})
+        in_use = user.store.enabled_tools()[0]["version"]
+        assert "還沒有套用" in await user.press(answer)
+        assert user.store.enabled_tools()[0]["version"] == in_use and "disputed" not in user.job
+        assert user.buttons["options"][0] == "核准" and '{"n": 7} → 14' in user.messages[-2]
+
+    async def test_a_new_exam_is_made_for_another_version(self, chat):
+        """100 was left out of the exam, because the version in use had it. The next one does not."""
+        user = await self.changed(chat, known=[(100, 200)])
+        user.sandbox.available = False
+        await user.press("核准")
+        user.sandbox.available = True
+        self.with_version(user, {"arguments": {"n": 7}, "expected": 14})
+        await user.press("再試一次")
+        assert user.job["status"] == "waiting"
+        await user.press("核准")
+        assert [item["arguments"]["n"] for item in user.job["results"]] == [7, 10, 11, 12, 13, 14, 100]
+
+    async def test_work_from_before_the_update_can_be_repeated(self, chat, tmp_path):
+        user = await self.changed(chat, known=[(3, 6)])
+        old = {key: value for key, value in user.job.items() if key not in ("replaces", "earlier", "unusable")}
+        user.store.save_job({**old, "status": "building", "specification_approved": "2026-12-23"})
+        user.questions.take(user.buttons["code"], 0, CHAT)
+        after = Chat(tmp_path, user.agent)
+        await after.workshop.report_interrupted(lambda session_id: after.notify)
+        await after.press("再試一次")
+        assert after.buttons["options"][0] == "核准" and after.said("舊版確認過的例子")
+        await after.press("核准")
+        assert after.buttons["options"][0] == "啟用"
+
+    async def test_the_agent_knows_the_parameters_to_keep(self, chat):
+        user = await self.changed(chat, known=[(3, 6)])
+        assert json.dumps(PARAMETERS, ensure_ascii=False) in user.agent.prompts("questions")[0]
+
+    async def test_the_exam_does_not_repeat_them(self, chat):
+        user = await self.changed(chat, known=[(100, 200)])
+        await user.press("核准")
+        assert [item["arguments"]["n"] for item in user.job["results"]] == [100, 10, 11, 12, 13, 14]
+
+    async def test_a_program_that_ignored_the_change_is_noticed(self, chat):
+        """It still gives the answer of the version in use, which alone would look right."""
+        user = await self.changed(chat, "right", "wrong_for_100", known=[(100, 200)], exams=[EXAM[:-1] + [case(100, 0)]])
+        await user.press("核准")
+        assert user.buttons["options"][0] == "程式對" and user.said("出題的一方認為：0")
+        await user.press("出題對")
+        assert user.buttons["options"][0] == "啟用"
+        assert user.job["known"] == [{"arguments": {"n": 100}, "expected": 0}]
+
+    async def test_other_parameters_make_them_unusable_and_that_is_said(self, chat):
+        user = chat()
+        self.with_version(user, {"arguments": {"text": "3"}, "expected": 6})
+        await user.request("修改 double")
+        assert user.said("有 1 個確認過的例子不能再用") and not user.said("舊版確認過的例子")
+        await user.press("核准")
+        assert user.buttons["options"][0] == "啟用"
+
+    async def test_versions_from_before_and_unused_ones_have_none(self, chat):
+        user = chat()
+        user.store.enable("double", user.store.add_version({**TOOL, "source": "old program"}))
+        await user.request("修改 double")
+        assert user.job["earlier"] == [] and user.job["unusable"] == 0
+        user.store.disable("double")
+        await user.request("修改 double")
+        assert user.job["earlier"] == []
+
+    async def test_repeating_after_a_failure_keeps_them(self, chat):
+        user = await self.changed(chat, known=[(4, 8)])
+        user.sandbox.available = False
+        await user.press("核准")
+        user.sandbox.available = True
+        await user.press("再試一次")
+        assert user.buttons["options"][0] == "啟用" and user.said('{"n": 4} → 8（確認過）')
+
+    @pytest.mark.parametrize("approvals", [0, 1])
+    async def test_refusing_a_change_says_what_stays_in_use(self, chat, approvals):
+        user = await self.changed(chat, known=[(3, 6)])
+        for _ in range(approvals):
+            await user.press("核准")
+        reply = await user.press(user.buttons["options"][-1])
+        assert reply == "好，不改了。double 繼續使用第 1 版。"
+        assert user.store.enabled_tools()[0]["version"] == 1

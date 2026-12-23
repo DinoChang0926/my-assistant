@@ -35,6 +35,10 @@ def to_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def fits(arguments: dict, parameters: dict) -> bool:
+    return Draft202012Validator(parameters).is_valid(arguments)
+
+
 def problem_of_proposal(found: dict, taken_names: Collection[str]) -> str:
     if found["impossible"] or found["questions"]:
         return ""
