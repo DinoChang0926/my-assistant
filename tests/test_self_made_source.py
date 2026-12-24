@@ -14,6 +14,7 @@ from src.perception import rest_api
 from src.perception.telegram_bot import TelegramBot
 from src.tools.self_made_source import SelfMadeToolError, SelfMadeToolSource
 from src.tools.toolbox import Toolbox
+from src.utils.credentials import CredentialError
 from tests.fakes import FakeToolSource
 
 CONTEXT = ToolContext("telegram_1", RoleRegistry.SUPERVISOR)
@@ -269,3 +270,29 @@ class TestCodingAgentSetting:
         chosen(CODING_AGENT="claude", **given)
         environment = main._coding_agent(tmp_path)._environment
         assert {name for name in environment if name.startswith(("CLAUDE", "ANTHROPIC"))} == passed_on
+
+
+@pytest.mark.parametrize("request_text, started", [
+    ("利用 GitHub Token 的工具：讀取 GitHub 上的資料", False),
+    ("用 github 憑證列出儲存庫", False),
+    ("用 GitLab 的 token 讀取專案", True),
+    ("計算文字裡 github 出現幾次", True),
+    ("整理 GitHub API 回傳的 JSON", True),
+])
+async def test_no_tool_is_made_for_what_a_stored_credential_already_does(tmp_path, request_text, started):
+    workshop = FakeWorkshop()
+    source = SelfMadeToolSource(ToolStore(tmp_path), FakeSandbox(), workshop, lambda: {"github": None})
+    toolbox = await Toolbox([source]).open(CONTEXT)
+    outcome = await toolbox.call("make_tool", {"request": request_text})
+    assert outcome.succeeded == started == bool(workshop.started)
+    assert started or "不需要另外做工具" in outcome.text
+
+
+async def test_unreadable_credentials_do_not_stop_tool_making(tmp_path):
+    def unreadable():
+        raise CredentialError("damaged")
+
+    workshop = FakeWorkshop()
+    source = SelfMadeToolSource(ToolStore(tmp_path), FakeSandbox(), workshop, unreadable)
+    await source.call("make_tool", {"request": "用 github token"}, CONTEXT)
+    assert workshop.started
