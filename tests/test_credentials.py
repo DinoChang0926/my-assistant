@@ -13,7 +13,8 @@ from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.core.events import AgentEvent, InputSource
-from src.core.interfaces import InvalidToolArguments
+from src.core.interfaces import InvalidToolArguments, ToolContext
+from src.core.roles import RoleRegistry
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
 from src.tools.credential_source import CredentialToolSource
@@ -143,7 +144,7 @@ class TestReadService:
         [spec] = await source.list_specs(None)
         assert "github（api.github.com）" in spec.description and VALUE not in str(spec)
         result = await source.call(spec.name, {"credential": "github", "path": "/user?a=1"}, None)
-        assert json.loads(result["content"]) == {"login": "me"}
+        assert result == 'api.github.com 的回應：\n{"login":"me"}'
         [request] = received
         assert (request.method, str(request.url)) == ("GET", "https://api.github.com/user?a=1")
         assert request.headers["authorization"] == f"Bearer {VALUE}"
@@ -167,6 +168,23 @@ class TestReadService:
         except InvalidToolArguments:
             pass
         assert {request.url.host for request in received} <= {"api.github.com"}
+
+    async def test_every_entry_of_a_long_list_stays_visible(self, store):
+        entries = [{"url": "https://x/" * 50, "id": 1, "node_id": "x" * 90, "note": VALUE, "text": "x" * 900, "title": f"entry-{number}"} for number in range(30)]
+        source, _ = service(store, lambda request: httpx.Response(200, json=entries))
+        result = await source.call("read_service", {"credential": "github", "path": "/user/repos"}, None)
+        assert all(f'"entry-{number}"' in result for number in range(30))
+        assert len(result) < 3300 and "https://x/" not in result and "ghp_" not in result
+
+    async def test_other_long_answers_are_shortened(self, store):
+        for answer in ("x" * 9000, json.dumps({"a": "x" * 9000}), json.dumps([1] * 9000), "[" * 9000):
+            source, _ = service(store, lambda request: httpx.Response(200, text=answer))
+            assert len(await source.call("read_service", {"credential": "github", "path": "/"}, None)) < 3400
+
+    async def test_an_error_described_by_the_service_is_not_a_failure_of_the_tool(self, store):
+        source, _ = service(store, lambda request: httpx.Response(200, json={"status": "error"}))
+        toolbox = await Toolbox([source]).open(ToolContext("s", RoleRegistry.SUPERVISOR))
+        assert (await toolbox.call("read_service", {"credential": "github", "path": "/builds/1"})).succeeded
 
     async def test_redirects_are_not_followed(self, store):
         source, received = service(store, lambda request: httpx.Response(302, headers={"location": "https://evil.example/"}))
