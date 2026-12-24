@@ -9,11 +9,15 @@ from typing import Optional
 
 import httpx
 
+from src.utils.environment import basic_environment
+
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SERVICE_NAME = "my-tools-mcp"
 _STARTUP_CHECKS = 20
+# Its tools need no key of the assistant
+_PASSED_ON = ("PYTHONUNBUFFERED", "PYTHONUTF8", "PYTHONIOENCODING", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE")
 _CHECK_INTERVAL_SECONDS = 15.0
 
 
@@ -61,7 +65,7 @@ class McpServerProcess:
             return True
         await self._terminate()
         environment = {
-            **os.environ,
+            **basic_environment(*_PASSED_ON),
             "PYTHONPATH": str(_PROJECT_ROOT),
             "STORAGE_PATH": self._storage_path,
             "SESSION_STORAGE_PATH": self._storage_path,

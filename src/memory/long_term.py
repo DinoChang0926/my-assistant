@@ -7,7 +7,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from src.utils.json_store import read_json, update_json
 
@@ -25,7 +25,8 @@ _MEMO_TRIGGERS = ("寫一筆新的備忘錄", "新增備忘錄")
 
 
 class LongTermMemory:
-    def __init__(self, storage_path: Path):
+    def __init__(self, storage_path: Path, mask: Callable[[str], str] = str):
+        self._mask = mask
         self._facts_file = storage_path / "local_memory.json"
         self._events_file = storage_path / "event_log.json"
 
@@ -65,7 +66,7 @@ class LongTermMemory:
         facts = {key: value for key, value in self._read_for_prompt(self._facts_file, {}).items()
                  if not key.startswith(_REMINDER_PREFIX)}
         for key, value in list(facts.items())[-_FACTS_SHOWN:]:
-            lines.append(f"- {_clip(str(key), _KEY_CHARACTERS)}：{_clip(str(value), _FACT_CHARACTERS)}")
+            lines.append(f"- {self._shown(key, _KEY_CHARACTERS)}：{self._shown(value, _FACT_CHARACTERS)}")
         if len(facts) > _FACTS_SHOWN:
             lines.append(f"- 另有 {len(facts) - _FACTS_SHOWN} 筆較早的記憶，可用 local_memory 的 list 查詢")
         # This session's own turns are already in its history.
@@ -73,8 +74,11 @@ class LongTermMemory:
                   if isinstance(entry, dict) and entry.get("session_id") != session_id]
         for entry in others[-_EVENTS_SHOWN:]:
             date = str(entry.get("timestamp", ""))[:10]
-            lines.append(f"- [{date}] {_clip(str(entry.get('key')), _KEY_CHARACTERS)}：{_clip(str(entry.get('value', '')), _EVENT_CHARACTERS)}")
+            lines.append(f"- [{date}] {self._shown(entry.get('key'), _KEY_CHARACTERS)}：{self._shown(entry.get('value', ''), _EVENT_CHARACTERS)}")
         return "\n".join(lines)
+
+    def _shown(self, value: Any, limit: int) -> str:
+        return _clip(self._mask(str(value)), limit)
 
     def _add_event(self, entry: dict) -> None:
         oldest = (datetime.now() - _EVENT_LIFETIME).isoformat()

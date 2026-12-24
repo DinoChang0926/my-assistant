@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
-from src.memory.redaction import redact_secrets
+from src.memory.redaction import mask_messages
 from src.memory.turns import without_failed_calls
 from src.perception.turn_view import describe_turn
 
@@ -86,31 +86,23 @@ class TestConversationStore:
 
 
 class TestRedaction:
-    def test_stored_password_is_masked_everywhere(self):
-        password = 'p"w\\密'
+    def test_a_value_is_masked_in_every_message_and_arguments_stay_valid(self):
+        def mask(text):
+            return text.replace('p"w', "[x]").replace("1234", "[x]")
+
         messages = [
-            {"role": "user", "content": f"記住密碼 {password}"},
-            secret_call("secret_manager_store", {"service": "X", "username": "me", "password": password}),
-            {"role": "tool", "tool_call_id": "c1", "content": "stored"},
-            {"role": "assistant", "content": f"已儲存 {password}"},
+            {"role": "user", "content": 'use p"w'},
+            secret_call("send", {"a": 'p"w', "b": [1234, True, None], "c": "text"}),
+            {"role": "tool", "tool_call_id": "c1", "content": 'got p"w'},
         ]
-        redacted = redact_secrets(messages)
-        arguments = json.loads(redacted[1]["tool_calls"][0]["function"]["arguments"])
-        assert arguments == {"service": "X", "username": "me", "password": "[已遮蔽]"}
-        assert password not in redacted[0]["content"] + redacted[3]["content"]
-
-    def test_arguments_stay_valid_and_keep_their_fields(self):
-        for password in (1234, "e"):
-            stored = redact_secrets([secret_call("secret_manager_store", {"service": "X", "username": "I", "password": password})])
-            arguments = json.loads(stored[0]["tool_calls"][0]["function"]["arguments"])
-            assert arguments == {"service": "X", "username": "I", "password": "[已遮蔽]"}
-
-    def test_a_password_repeated_in_another_case_is_masked(self):
-        messages = [secret_call("secret_manager_store", {"password": "hunter2"}), {"role": "assistant", "content": "存好 Hunter2"}]
-        assert redact_secrets(messages)[1]["content"] == "存好 [已遮蔽]"
+        masked = mask_messages(messages, mask)
+        arguments = json.loads(masked[1]["tool_calls"][0]["function"]["arguments"])
+        assert arguments == {"a": "[x]", "b": ["[x]", True, None], "c": "text"}
+        assert (masked[0]["content"], masked[2]["content"]) == ("use [x]", "got [x]")
 
     def test_other_turns_are_unchanged(self):
-        assert redact_secrets(turn("hello")) == turn("hello")
+        messages = [*turn("hello"), secret_call("send", {"a": 1})]
+        assert mask_messages(messages, str) == messages
 
 
 class TestLongTermMemory:

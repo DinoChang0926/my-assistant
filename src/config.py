@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     CLAUDE_CODE_OAUTH_TOKEN: Optional[str] = None
     ANTHROPIC_API_KEY: Optional[str] = None
 
+    # Decrypts storage/credentials.json. scripts/credential.py creates it
+    CREDENTIAL_PRIVATE_KEY: Optional[str] = None
+
     # Telegram Bot
     TELEGRAM_BOT_TOKEN: Optional[str] = None
     # Comma-separated user ids. Everybody else is refused, also when this is empty.

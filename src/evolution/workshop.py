@@ -52,12 +52,14 @@ class WorkshopError(Exception):
 class Workshop:
     """Works on one tool at a time, in the background, because it takes longer than a turn of the conversation."""
 
-    def __init__(self, agent: CodingAgent, sandbox: Sandbox, store: ToolStore, questions: Questions, other_tools: Toolbox):
+    def __init__(self, agent: CodingAgent, sandbox: Sandbox, store: ToolStore, questions: Questions, other_tools: Toolbox,
+                 mask: Callable[[str], str] = str):
         self._agent = agent
         self._sandbox = sandbox
         self._store = store
         self._questions = questions
         self._other_tools = other_tools
+        self._mask = mask
         self._task: Optional[asyncio.Task] = None
         self._current: Optional[str] = None
         # Held from the check that nothing is running until the work of an answer has begun
@@ -165,7 +167,7 @@ class Workshop:
     async def answer_in_words(self, code: str, text: str, session_id: Optional[str], notify: Optional[StatusCallback]) -> str:
         """Words explain or change something. They never approve: a change leads to a new proposal."""
         async with self._answering:
-            return await self._answer_in_words(code, text, session_id, notify)
+            return await self._answer_in_words(code, self._mask(text), session_id, notify)
 
     async def _answer_in_words(self, code: str, text: str, session_id: Optional[str], notify: Optional[StatusCallback]) -> str:
         if self.busy:

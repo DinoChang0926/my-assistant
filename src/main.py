@@ -26,27 +26,32 @@ from src.perception import rest_api
 from src.perception.gateway import UnifiedGateway
 from src.perception.scheduler import SchedulerService
 from src.perception.telegram_bot import TelegramBot
+from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
 from src.tools.registry import ToolRegistry
 from src.tools.self_made_source import SelfMadeToolSource
 from src.tools.toolbox import Toolbox
-from src.utils.recent_logs import RecentLogs
+from src.utils.credentials import CredentialStore
+from src.utils.recent_logs import MaskedFormatter, RecentLogs
 
 MCP_BASE_URL = "http://127.0.0.1:8001"
 
 os.makedirs(settings.SESSION_STORAGE_PATH, exist_ok=True)
-recent_logs = RecentLogs(secrets=(
+credentials = CredentialStore(Path(settings.SESSION_STORAGE_PATH), settings.CREDENTIAL_PRIVATE_KEY)
+recent_logs = RecentLogs(mask=credentials.mask, secrets=(
     settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY, settings.CLAUDE_CODE_OAUTH_TOKEN, settings.ANTHROPIC_API_KEY,
+    settings.CREDENTIAL_PRIVATE_KEY,
 ))
+log_handlers = [
+    logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
+    logging.StreamHandler(sys.stdout),
+]
+for log_handler in log_handlers:
+    log_handler.setFormatter(MaskedFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", credentials.mask))
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
-        logging.StreamHandler(sys.stdout),
-        recent_logs,
-    ],
+    handlers=[*log_handlers, recent_logs],
 )
 # httpx logs every request URL, and Telegram puts the bot token in the URL.
 for noisy_logger in ("httpcore", "httpx", "mcp"):
@@ -74,25 +79,27 @@ async def lifespan(app: FastAPI):
 
     registry = ToolRegistry()
     await registry.refresh()
-    sources = [registry, McpToolSource(f"{MCP_BASE_URL}/sse")]
+    sources = [registry, CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse")]
     workshop = tool_store = None
     if settings.self_made_tools_enabled:
         tool_store = ToolStore(storage_path / "self_made_tools")
         sandbox = Sandbox(settings.SANDBOX_SOCKET)
         questions = Questions(storage_path / "self_made_tools" / "questions.json")
-        workshop = Workshop(_coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)))
+        workshop = Workshop(
+            _coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)), mask=credentials.mask)
         # Last, so a self-made tool can never take the place of another one
         sources.append(SelfMadeToolSource(tool_store, sandbox, workshop))
-    toolbox = Toolbox(sources)
+    toolbox = Toolbox(sources, credentials.mask)
 
     conversations = ConversationStore(storage_path / "conversations")
     orchestrator = TaskOrchestrator(
         loop=AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
         toolbox=toolbox,
         conversations=conversations,
-        memory=LongTermMemory(storage_path),
+        memory=LongTermMemory(storage_path, credentials.mask),
         max_turns=settings.SESSION_MAX_TURNS,
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
+        mask=credentials.mask,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
     rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs, workshop, tool_store)
