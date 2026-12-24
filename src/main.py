@@ -88,7 +88,7 @@ async def lifespan(app: FastAPI):
         workshop = Workshop(
             _coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)), mask=credentials.mask)
         # Last, so a self-made tool can never take the place of another one
-        sources.append(SelfMadeToolSource(tool_store, sandbox, workshop))
+        sources.append(SelfMadeToolSource(tool_store, sandbox, workshop, credentials.readable))
     toolbox = Toolbox(sources, credentials.mask)
 
     conversations = ConversationStore(storage_path / "conversations")
