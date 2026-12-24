@@ -4,7 +4,6 @@ To support another one, derive from CliAgent: say which command to run and how t
 """
 import asyncio
 import logging
-import os
 from abc import abstractmethod
 from pathlib import Path
 from typing import Optional
@@ -12,15 +11,10 @@ from typing import Optional
 from jsonschema import Draft202012Validator
 
 from src.core.interfaces import AgentAnswer, CodingAgent, CodingAgentError
+from src.utils.environment import basic_environment
 
 logger = logging.getLogger(__name__)
 
-# Everything else stays here: the environment of the assistant holds the keys of its other services
-_PASSED_ON = (
-    "PATH", "HOME", "LANG", "TZ",
-    # For programs on Windows
-    "SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
-)
 _DETAIL_LIMIT = 300
 
 
@@ -33,7 +27,7 @@ class CliAgent(CodingAgent):
         ``credentials`` are the only settings of the assistant that the program gets to see.
         """
         self._working_directory = working_directory
-        self._environment = {name: os.environ[name] for name in _PASSED_ON if name in os.environ} | credentials
+        self._environment = basic_environment() | credentials
         self._timeout_seconds = timeout_seconds
 
     @abstractmethod

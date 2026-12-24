@@ -8,6 +8,5 @@
 #   TOOL_CATEGORY: str          – category name applied to all tools in the module
 #
 # ⚠️ Remaining Tech Debt:
-#   - secret_manager still `from src.utils.secret_manager import SecretManager` (reverse dep)
 #   - send_telegram_buttons still uses BaseTool (needs runtime status_callback injection)
 #   - Phase 3b should implement MCP Server to fully decouple tools from src/

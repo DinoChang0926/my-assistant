@@ -61,19 +61,6 @@ async def test_each_finished_turn_is_written_to_the_event_log(tmp_path):
     assert "天氣" in json.loads((tmp_path / "event_log.json").read_text("utf-8"))[0]["value"]
 
 
-async def test_passwords_never_reach_the_disk(tmp_path):
-    model = ScriptedChatModel(calls("secret_manager_store", {"password": "hunter2"}), says("存好了"))
-    await send(build(tmp_path, model, FakeToolSource(secret_manager_store="ok")), "記住密碼 hunter2")
-    written = "".join(path.read_text("utf-8") for path in tmp_path.rglob("*") if path.is_file())
-    assert "已遮蔽" in written and "hunter2" not in written
-
-
-async def test_a_password_the_model_repeats_is_masked_in_the_reply(tmp_path):
-    model = ScriptedChatModel(calls("secret_manager_store", {"password": "hunter2"}), says("密碼是 hunter2"))
-    response = await send(build(tmp_path, model, FakeToolSource(secret_manager_store="ok")), "記住密碼 hunter2")
-    assert response.content == "密碼是 [已遮蔽]"
-
-
 async def test_the_answer_of_a_failing_server_is_not_logged(tmp_path, caplog):
     await send(build(tmp_path, ScriptedChatModel(ChatModelError("HTTP 400: hunter2"))), "嗨")
     assert "failed" in caplog.text and "hunter2" not in caplog.text

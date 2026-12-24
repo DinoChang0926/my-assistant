@@ -283,14 +283,6 @@ class TestUrlFetcher:
 
 
 class TestCredentialTools:
-    async def test_the_model_learns_only_whether_a_credential_exists(self, monkeypatch):
-        from atomic import static_tool_secret_manager as tool
-
-        monkeypatch.setattr(tool.SecretManager, "get", lambda service, username: "hunter2" if username == "me" else None)
-        assert "hunter2" not in await tool.secret_manager_check("X", "me")
-        with pytest.raises(LookupError):
-            await tool.secret_manager_check("X", "other")
-
     async def test_a_google_authorisation_survives_a_round_trip(self, tmp_path, monkeypatch):
         from atomic import google_credentials
         from google.oauth2.credentials import Credentials

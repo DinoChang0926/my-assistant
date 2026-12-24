@@ -158,11 +158,11 @@ async def test_an_error_returned_as_a_result_counts_as_a_failure(result, succeed
 
 async def test_a_password_in_an_error_message_does_not_reach_the_log(caplog):
     error = McpToolError("validation error: input_value={'password': 'hunter2'}")
-    toolbox = await Toolbox([FakeToolSource(secret_manager_store=error)]).open(CHAT)
+    toolbox = await Toolbox([FakeToolSource(sign_in=error)]).open(CHAT)
     with caplog.at_level("DEBUG"):
-        outcome = await toolbox.call("secret_manager_store", {"password": "hunter2"})
+        outcome = await toolbox.call("sign_in", {"password": "hunter2"})
     assert not outcome.succeeded
-    assert "secret_manager_store" in caplog.text and "hunter2" not in caplog.text
+    assert "sign_in" in caplog.text and "hunter2" not in caplog.text
 
 
 async def test_skills_endpoints_list_tools_from_every_source(registry):
