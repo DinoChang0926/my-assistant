@@ -12,7 +12,7 @@
 - **降級執行**：MCP 工具伺服器中斷時仍可對話，助理會說明哪些功能暫時不能用；系統在背景重新啟動它。
 - **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上，在 Telegram 輸入 `/new` 可以從空白重新開始；長期事實與近期事件由所有對話共用。
 - **自我修正**：工具參數填錯時，由程式退回並要求模型改正，不會失敗一次就放棄。
-- **憑證不外露**：在對話之外加密存放，由程式在使用時解密並附上，模型只看得到名稱。見[憑證](#憑證)。
+- **憑證不外露**：由你在 KeePassXC 管理，只匯出你選的幾筆。程式在使用時附上，模型只看得到名稱。見[憑證](#憑證)。
 - **自己做工具**（預設關閉）：依你的要求由 Claude 寫程式，在隔離環境實際執行，經你核准才啟用。見[自製工具](#自製工具)。
 
 ## 架構
@@ -30,6 +30,8 @@ graph TD
     Toolbox --> Local[主程式內的工具]
     Toolbox -->|SSE| MCP[MCP 工具伺服器<br/>獨立行程]
     Orchestrator <--> Memory[(對話紀錄<br/>長期記憶)]
+    KeePassXC[KeePassXC<br/>你的所有密碼] -->|只匯出 my-assistant 群組| Shared[(assistant.kdbx<br/>另一組密碼)]
+    Shared --> Local
 ```
 
 一則訊息的處理順序：
@@ -64,7 +66,14 @@ storage/                 執行時的資料（不進版本控制）
 
 ## 快速開始
 
-需要 [Ollama](https://ollama.com/) 和約 8 GB 顯示記憶體。
+需要 [Ollama](https://ollama.com/)、[Docker](https://docs.docker.com/engine/install/)（或 Python 3.11 以上）和約 8 GB 顯示記憶體。
+```bash
+git clone https://github.com/DinoChang0926/my-assistant.git
+cd my-assistant
+mkdir storage        # 先建立，否則 Docker 會把它建成只有 root 能寫入
+```
+
+**Windows**：把專案下載到 Windows 的資料夾，Docker 和 Ollama 則裝在 WSL 裡。`docker` 與 `ollama` 指令在 WSL 執行，例如先 `cd /mnt/c/專案路徑`；`git` 和 `python` 指令在 PowerShell 執行，KeePassXC 才用得到顯示的路徑。使用[憑證](#憑證)時，Windows 也要安裝 Python 3.11 以上。
 
 ### 1. 準備模型
 
@@ -101,7 +110,7 @@ cp .env.example .env
 | `CODING_AGENT` / `CODING_AGENT_MODEL` | 無 / `sonnet` | 寫工具的命令列程式與模型，目前支援 `claude`。更改前者後要重新建置映像 |
 | `CODING_AGENT_TIMEOUT_SECONDS` | `300` | 它單次回答的時間上限 |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | 無 | Claude 的登入方式，二選一 |
-| `CREDENTIAL_PRIVATE_KEY` | 無 | 解開[憑證](#憑證)用的私鑰，由 `python scripts/credential.py init` 產生。遺失時憑證要重新輸入 |
+| `CREDENTIAL_PASSWORD` | 無 | 打開[憑證](#憑證)分享檔的密碼，由 `python scripts/credential.py init` 產生 |
 
 #### 由 Claude 回答
 
@@ -119,7 +128,7 @@ cp .env.example .env
 **Docker（Linux，或 WSL 內的 Docker）**
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 curl http://localhost:8081/health
 ```
 
@@ -128,7 +137,7 @@ curl http://localhost:8081/health
 **本機**
 
 ```bash
-python -m venv venv
+python -m venv venv             # Ubuntu 先執行 sudo apt install python3-venv，並改用 python3
 source venv/bin/activate        # Windows：.\venv\Scripts\activate
 pip install -r requirements.txt
 python -m src.main
@@ -145,6 +154,82 @@ curl -X POST http://localhost:8081/chat \
 上面是 Docker 的連接埠；在本機直接執行時，把 `8081` 換成 `8000`。
 
 使用相同的 `session_id` 就會接續同一個對話。沒有提供時會產生新的，並放在回應的 `metadata.session_id`。模型沒有成功回覆時，`metadata.failed` 為 `true`，`tool_calls` 仍會列出中斷前執行過的工具。
+
+## 更新與維護
+
+以下指令都在專案目錄執行。
+
+### 更新
+
+```bash
+docker tag my-assistant-agent-core:latest my-assistant-agent-core:previous   # 保留目前的版本；它運作正常時才執行
+git pull
+docker compose up -d --build
+curl http://localhost:8081/health
+```
+
+Windows 請在 PowerShell 執行 `git pull`，確認成功後再到 WSL 執行其他行。最後一行回應 `{"status":"ok"}` 就是啟動完成，剛啟動時要等幾秒。有問題時看 `docker compose logs --tail 50 agent-core`。
+
+映像名稱的開頭是專案的資料夾名稱，改過名稱時請跟著換。資料在 `storage/`，重新建置不會影響。
+
+### 退回上一版
+
+```bash
+docker tag my-assistant-agent-core:previous my-assistant-agent-core:latest
+docker compose up -d
+```
+
+只退回助理的程式，不會還原 `storage/`、`.env`、`docker-compose.yml` 和自製工具的隔離環境。在新版修好之前不要加 `--build`，否則會再次建置新版。
+
+### 更改之後要做什麼
+
+| 改了什麼 | 要做什麼 |
+|---|---|
+| KeePassXC 的 `my-assistant` 群組 | 存檔即可 |
+| `.env` | `docker compose up -d`。只用 `restart` 不會讀到新的設定 |
+| `.env` 的 `CHAT_AGENT` 或 `CODING_AGENT`，或是程式 | `docker compose up -d --build` |
+
+### 備份與搬到另一台電腦
+
+這些資料不在版本控制中，遺失就無法復原：
+
+| 內容 | 位置 |
+|---|---|
+| 對話、記憶、提醒、自製工具 | `storage/` |
+| 設定與 Token | `.env` |
+| 所有密碼 | KeePassXC 資料庫，在你自己選的位置。另外要記得主密碼 |
+
+備份前先執行 `docker compose stop`，避免複製到寫到一半的檔案，完成後執行 `docker compose start`。Windows 直接複製即可；Linux 上部分檔案屬於 root，請用 `sudo tar czf 備份檔.tar.gz .env storage`，還原時用 `sudo tar xzf`。`.env` 和 `storage/` 含有 Token 與私人對話，備份請放在只有你能存取的地方。
+
+搬到另一台電腦時：
+
+1. 在舊電腦執行 `docker compose down`。兩邊同時使用同一個 Telegram 機器人會互相干擾。
+2. 在新電腦依[快速開始](#快速開始)下載專案並準備模型，把備份的 `storage/` 和 `.env` 放回專案目錄，也把 KeePassXC 資料庫帶過去。
+3. 執行 `docker compose up -d --build`。
+4. 安裝 KeePassXC 並開啟資料庫。在「設定 → KeeShare」重新勾選允許匯出，確認 `my-assistant` 群組的匯出路徑符合新的位置，再存檔一次。沒做這步時，助理仍讀得到舊的匯出檔，但之後的更改不會生效。
+
+### Windows 登入後自動啟動
+
+用 `docker compose up -d` 啟動的容器會隨 Docker 自動啟動，但 WSL 不會自己啟動，閒置時也可能關閉。重新開機後要登入 Windows，助理才會啟動。
+
+1. 在 WSL 執行 `sudo systemctl enable docker ollama`。
+2. 在 `%USERPROFILE%\.wslconfig` 加入以下內容，再執行 `wsl --shutdown`。它會停止 WSL 裡的所有程式：
+
+   ```ini
+   [general]
+   instanceIdleTimeout=-1
+
+   [wsl2]
+   vmIdleTimeout=-1
+   ```
+
+3. 在 PowerShell 建立登入時啟動 WSL 的排程。`Ubuntu-24.04` 換成 `wsl -l` 列出的名稱：
+
+   ```powershell
+   $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument "--headless wsl.exe -d Ubuntu-24.04 -e true"
+   $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+   Register-ScheduledTask -TaskName "Start WSL at logon" -Action $action -Trigger $trigger
+   ```
 
 ## REST API
 
@@ -229,23 +314,33 @@ curl -X POST http://localhost:8081/chat \
 
 ## 憑證
 
-讓助理用你的 Token 讀取需要登入的服務，例如 GitHub，而模型看不到 Token。
+讓助理用你的 Token 讀取需要登入的服務，例如 GitHub，而模型看不到 Token。憑證由你在 [KeePassXC](https://keepassxc.org/) 管理，助理只讀得到你放進 `my-assistant` 群組的那幾筆。
 
-```bash
-python scripts/credential.py init                        # 產生金鑰並寫入 .env，只需要做一次
-docker compose up -d --build                             # 使用 Docker 時，讓容器拿到金鑰
-python scripts/credential.py set github api.github.com   # 接著輸入 Token，畫面不會顯示
-```
+第一次設定：
 
-在本機的專案目錄執行，需要先安裝 `requirements.txt`。Windows 請用 PowerShell，Git Bash 無法隱藏輸入。之後就能對助理說「用 github 讀 /user」。更換或刪除（`set`、`remove`）立即生效，不用重新啟動。`list` 列出名稱與網站，`log` 列出何時更換、何時使用。
+1. 安裝 KeePassXC，建立資料庫並設定只有你知道的主密碼。資料庫不要存在專案目錄。
+2. 依[啟動](#3-啟動)的「本機」一節建立 `venv`、啟用並安裝 `requirements.txt`，再執行 `python scripts/credential.py init`。它把一組新密碼寫入 `.env`，並顯示分享檔的路徑。
+3. 在 KeePassXC 的「設定 → KeeShare」勾選允許匯出。
+4. 新增 `my-assistant` 群組，編輯它的 KeeShare 設定：類型選匯出，路徑和密碼填第 2 步的內容。
+5. 執行 `docker compose up -d --build`，讓助理拿到密碼。
 
-- **檔案裡只有密文**：`storage/credentials.json` 的格式是 `{"名稱": "加密後的值"}`，以公鑰加密。私鑰只在 `.env` 的 `CREDENTIAL_PRIVATE_KEY`，由主程式在使用的當下解密。
-- **只送到指定的網站**：網站和 Token 一起加密。助理只能選名稱和路徑，不能換網站；網站要求轉址時不會跟過去。
-- **只送讀取請求**：目前只送 GET。少數服務允許用 GET 修改資料，所以 Token 本身也要選只能讀取的。存入憑證就代表同意助理讀取那個網站，之後不會每次詢問，但每次使用都有紀錄。
+之後要給助理的憑證，就在這個群組新增一筆：
+
+| 欄位 | 內容 |
+|---|---|
+| 標題 | 助理看到的名稱，例如 `github` |
+| 密碼 | Token |
+| 網址 | 只會送到這個網站，例如 `https://api.github.com` |
+| 自訂欄位 `header` | 選填。預設放在 `Authorization: Bearer`，服務使用其他標頭時填名稱，例如 `X-Api-Key` |
+
+存檔後立即生效，就能對助理說「用 github 讀 /user」。把一筆移出群組或刪除並存檔後，助理就不能再用；要一次全部收回時，刪除 `storage/assistant.kdbx`，因為停用分享不會刪掉已匯出的檔案。`python scripts/credential.py list` 列出助理能用的憑證，`log` 列出何時使用。
+
+- **助理解不開其他密碼**：分享檔 `storage/assistant.kdbx` 只有這個群組的內容，用另一組密碼加密。助理沒有你的主密碼，也讀不到原本的資料庫。
+- **只送到指定的網站**：就是那一筆的網址。助理只能選名稱和路徑，不能換網站；網站要求轉址時不會跟過去。
+- **只送讀取請求**：目前只送 GET。少數服務允許用 GET 修改資料，所以 Token 本身也要選只能讀取的。放進群組就代表同意助理讀取那個網站，之後不會每次詢問，但每次使用都有紀錄。
 - **自製工具不能使用**：它們在隔離環境執行，拿不到憑證，也不能連網。要求做工具來利用存好的憑證時，助理會請你直接說要看什麼資料。
 - **內容過長會截斷**：回應最多保留約 3000 字。內容是清單時，每一筆只留名稱、標題等開頭的部分；筆數太多時請加上 `?per_page=20` 之類的參數。
 - **不外露**：已存的值在交給模型、寫入對話與 log 之前都會遮蔽，服務把它原樣回傳時也一樣。
-- 預設放在 `Authorization: Bearer`。服務使用其他標頭時加上 `--header X-Api-Key`。
 
 請使用權限最小、只能讀取的 Token。曾經貼在對話裡的 Token 請先撤銷，換一個新的再存。
 
@@ -253,7 +348,7 @@ python scripts/credential.py set github api.github.com   # 接著輸入 Token，
 
 缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話由 `LLM_MODEL` 或 `CHAT_AGENT` 處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
 
-預設關閉。在 `.env` 設定後，用 `docker compose up --build` 重新建置：
+預設關閉。在 `.env` 設定後，用 `docker compose up -d --build` 重新建置：
 
 ```bash
 COMPOSE_PROFILES=self-made-tools
@@ -370,7 +465,8 @@ sequenceDiagram
 | 每次 MCP 操作各自建立連線 | 伺服器重新啟動後自動恢復，不需要重新連線的邏輯 | 每次多一次本機連線的時間 |
 | 模型回傳空白時再問一次 | 小模型會在沒有錯誤的情況下回傳空白 | 發生時多一次模型呼叫 |
 | `storage/` 的 JSON 檔上鎖後整檔替換，讀不懂就拒絕寫入 | 主程式與工具伺服器會同時修改同一個檔案；實測未上鎖時，30 筆同時寫入只留下 1 筆 | 檔案損壞時需要人工修復，期間不能新增記憶 |
-| 憑證在對話外輸入，也不提供給模型 | 模型拿到的內容可能經由按鈕、記憶或網址流出，提示詞與事後遮蔽都擋不住 | 要在電腦上執行指令才能新增；助理不能唸出忘記的密碼 |
+| 憑證在對話外輸入，也不提供給模型 | 模型拿到的內容可能經由按鈕、記憶或網址流出，提示詞與事後遮蔽都擋不住 | 要在 KeePassXC 新增；助理不能唸出忘記的密碼 |
+| 用 KeePassXC 管理憑證，不自己做 | 保管所有密碼的程式需要長期維護與稽核 | 要另外安裝；讀取它的檔案需要 GPL-3.0 的 `pykeepass`，日後要為這個 repo 選授權條款時須相容 |
 | 只打開使用者給過或搜尋到的網址，Telegram 訊息也不顯示網址預覽 | 網頁可能誘導模型把私人資料夾帶在網址裡送出去。用另一個模型檢查網頁也可能被騙，網址則由程式比對 | 網頁裡的連結要使用者貼回來才能開 |
 | 自製工具在另一個容器執行，每次呼叫都是新的行程 | 模型寫的程式不能信任；同一個行程內的限制都能被 Python 程式自己繞過 | 每次呼叫多約 0.1 秒；工具不能連網、不能存檔 |
 | 提醒因網路問題沒送出時，每分鐘重試 | 標成已送出的話，使用者永遠不會知道漏了一則 | 已送達但回應逾時或標記寫入失敗時，可能收到重複的提醒 |
@@ -378,8 +474,8 @@ sequenceDiagram
 ## 已知限制
 
 - **小模型可能謊報完成**：要求助理做它沒有工具的事（例如寄信）時，Qwen3 8B 有時會回答「已寄出」。在提示詞中明確禁止後，3 次實測仍出現 1 次。`/chat` 回應的 `tool_calls` 列出實際執行過的工具，以它為準。
-- **程式只認得存好的憑證**：沒有用指令存過的密碼，程式認不出來也無法遮蔽，所以不要貼在對話裡。以文字以外的形式變造過的值（例如 Base64）也認不出來。
-- **私鑰和密文在同一台電腦**：能防止 `credentials.json` 單獨外流，防不了已經能控制這台電腦的人。
+- **程式只認得存好的憑證**：沒有放進 my-assistant 群組的密碼，程式認不出來也無法遮蔽，所以不要貼在對話裡。以文字以外的形式變造過的值（例如 Base64）也認不出來。
+- **分享檔和它的密碼在同一台電腦**：能防止 `assistant.kdbx` 單獨外流，防不了已經能控制這台電腦的人。KeePassXC 裡其他的密碼不在這個檔案中。
 - **失敗的回合可能缺少內容**：失敗時還不知道哪個字是密碼，所以只要訊息提到密碼、憑證或金鑰，就只保存步驟，不保存內容。
 - **網頁內容可能影響模型**：助理讀取的網頁若藏有指令，模型可能照做。它拿不到憑證的內容，連不到內部網路，也不能打開自己拼出來的網址，但仍可能給你錯誤的答案、把資料放進搜尋關鍵字，或在記憶裡存入一小段指令，影響之後的對話。
 - **網頁裡的連結不會自動打開**：助理只開你在最近幾輪對話裡給過，或搜尋到的網址。要看其他連結時，請先檢查網址裡有沒有自己的資料，再貼給它。
@@ -413,5 +509,5 @@ docker compose -f tests/sandbox/docker-compose.yml down -v
 - **助理重複之前的做法或回覆**：小模型容易照著舊對話做。在 Telegram 輸入 `/new` 重新開始。舊對話不會刪除，仍可在對話檢視頁查看。
 - **查詢一則訊息用了哪些工具**：在 `storage/debug.log` 搜尋 `[Tool]`，或看 `/chat` 回應的 `tool_calls`。
 - **Telegram 回覆「只提供給指定的使用者」**：把回覆中的編號填進 `TELEGRAM_ALLOWED_USER_IDS` 後重新啟動。
-- **憑證不能用**：執行 `python scripts/credential.py list`。顯示「金鑰不同」時，換回原本的 `CREDENTIAL_PRIVATE_KEY`，或重新輸入憑證。助理沒有 `read_service` 工具時，先執行 `docker compose up -d --build` 讓它拿到金鑰。舊版存在 `storage/.secrets.enc`、系統憑證管理員或 `CREDENTIAL_{服務}_{帳號}` 的憑證不會自動搬移，請重新輸入。
+- **憑證不能用**：執行 `python scripts/credential.py list`，它會列出助理能用的憑證，以及不能用的原因。列得出來但助理沒有 `read_service` 工具時，執行 `docker compose up -d --build` 讓它拿到密碼。舊版用指令存在 `storage/credentials.json` 的憑證不會搬移，請在 KeePassXC 重新輸入，再刪除這個檔案和 `.env` 裡的 `CREDENTIAL_PRIVATE_KEY`。
 - **檢查工具能否載入**：執行 `python scripts/diagnose_tools.py`。
