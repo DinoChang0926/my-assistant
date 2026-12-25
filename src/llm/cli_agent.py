@@ -44,11 +44,11 @@ class CliAgent(CodingAgent):
             answer = self._read(output, exit_code)
         except (ValueError, KeyError, TypeError) as error:
             detail = (errors.strip() or output.strip())[-_DETAIL_LIMIT:]
-            raise CodingAgentError(f"{self.label} 的回應格式不符（離場碼 {exit_code}）：{detail}") from error
+            raise CodingAgentError(f"{self.label} 的回應格式不符（離場碼 {exit_code}）", detail) from error
         # Not every program enforces the schema
         problem = next(Draft202012Validator(answer_schema).iter_errors(answer.content), None)
         if problem:
-            raise CodingAgentError(f"{self.label} 的答案不符合要求的格式：{problem.message[:_DETAIL_LIMIT]}")
+            raise CodingAgentError(f"{self.label} 的答案不符合要求的格式", problem.message[:_DETAIL_LIMIT])
         return answer
 
     async def _run(self, command: list[str], prompt: str) -> tuple[str, str, int]:
