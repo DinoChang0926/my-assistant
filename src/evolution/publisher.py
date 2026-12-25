@@ -221,7 +221,8 @@ def _overview(shown: dict[str, dict]) -> str:
 
 
 def _cases(cases: Optional[list[dict]]) -> list[dict]:
-    return [{field: case[field] for field in ("why", "arguments", "expected") if field in case} for case in cases or []]
+    """Without the remarks of the examiner: it knows the words of the user, who has not seen what it wrote."""
+    return [{field: case[field] for field in ("arguments", "expected") if field in case} for case in cases or []]
 
 
 def _to_text(data: Any) -> str:

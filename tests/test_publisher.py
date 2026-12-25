@@ -20,7 +20,7 @@ TOOL = {
     "name": "double", "description": "把數字|加倍。\n", "parameters": {"type": "object"}, "returns": "整數", "requirements": ["回傳兩倍"],
     "source": "def run(n):\n    return n * 2", "request": "my own words", "decisions": [{"question": "q", "answer": "my answer"}],
     "plan": ["乘以二"], "job": "20261225-1", "known": [{"arguments": {"n": 3}, "expected": 6, "note": "hidden"}],
-    "exam": [{"why": "大數", "arguments": {"n": 100}, "expected": 200}],
+    "exam": [{"why": "the user said: my own words", "arguments": {"n": 100}, "expected": 200}],
 }
 
 
