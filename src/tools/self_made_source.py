@@ -7,9 +7,10 @@ from typing import Any, Callable, Iterable, Optional
 from jsonschema import Draft202012Validator
 
 from src.core.interfaces import InvalidToolArguments, ToolContext, ToolSource, ToolSpec
+from src.core.replies import MAKE_TOOL, MAKING_STARTED
 from src.evolution.sandbox import Sandbox
 from src.evolution.store import ToolStore
-from src.evolution.workshop import CHOOSE_TOOL_VERSION, MAKE_TOOL, SEEN_THROUGH_API, Workshop
+from src.evolution.workshop import CHOOSE_TOOL_VERSION, SEEN_THROUGH_API, Workshop
 from src.utils.credentials import CredentialError
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,7 @@ class SelfMadeToolSource(ToolSource):
             self._workshop.start(request, context)
             if context.status_callback is None:
                 return f"已經開始製作，還沒有做好。{SEEN_THROUGH_API}"
-            return "已經開始製作，還沒有做好，使用者現在不需要做任何事。只要回覆他：「開始準備了，有問題要問或規格準備好時，會直接傳給你。」"
+            return f"已經開始製作，還沒有做好，使用者現在不需要做任何事。只要回覆他：「{MAKING_STARTED}」"
         if name == _CHOOSE.name:
             return await self._workshop.ask_version(arguments["name"], context)
         tool = self._tools[name]

@@ -8,6 +8,7 @@ from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.core.events import AgentEvent, InputSource
 from src.core.interfaces import ChatModel, ChatModelError
+from src.core.replies import MAKING_STARTED
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
 from src.perception.turn_view import describe_turn
@@ -151,3 +152,23 @@ async def test_an_interrupted_turn_tells_what_was_already_done(tmp_path):
     assert "連線中斷" in response.content and "已執行：create_event" in response.content
     assert response.tool_calls == [{"name": "create_event", "succeeded": True}]
     assert response.metadata["failed"] is True
+
+
+async def test_a_claim_to_have_started_a_tool_is_checked(tmp_path):
+    source = FakeToolSource(make_tool="started")
+    model = ScriptedChatModel(says(MAKING_STARTED), calls("make_tool"), says(MAKING_STARTED))
+    response = await send(build(tmp_path, model, source), "做一個工具")
+    assert response.content == MAKING_STARTED and response.tool_calls == [{"name": "make_tool", "succeeded": True}]
+    assert "沒有呼叫 make_tool" in model.requests[1]["messages"][-1]["content"]
+
+
+async def test_a_repeated_claim_is_not_passed_on(tmp_path):
+    model = ScriptedChatModel(says(MAKING_STARTED), says("開始準備了。"))
+    response = await send(build(tmp_path, model, FakeToolSource(make_tool="started")), "做一個工具")
+    assert response.content.startswith("沒有開始製作工具")
+
+
+async def test_a_refused_tool_is_not_reported_as_started(tmp_path):
+    model = ScriptedChatModel(calls("make_tool"), says(MAKING_STARTED))
+    response = await send(build(tmp_path, model, FakeToolSource(make_tool={"status": "error"})), "做一個工具")
+    assert response.content.startswith("沒有開始製作工具") and len(model.requests) == 2
