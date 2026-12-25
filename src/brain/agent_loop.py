@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field, replace
 
 from src.brain.context_window import fit_messages
+from src.brain.known_addresses import FETCH_TOOL, known_address, refusal
 from src.core.interfaces import ChatModel, ChatModelError, ChatReply, ToolCall, ToolOutcome
 from src.core.replies import MAKE_TOOL, claims_making_started
 from src.tools.toolbox import OpenToolbox, rejected
@@ -99,7 +100,7 @@ class AgentLoop:
                 step = {"kind": "tool", "name": call.name, "succeeded": None, "seconds": None}
                 record.steps.append(step)
                 started = time.monotonic()
-                outcome = await self._run_tool(call, toolbox)
+                outcome = await self._run_tool(call, toolbox, [*(message for old in history for message in old), *turn])
                 step["succeeded"], step["seconds"] = outcome.succeeded, _seconds_since(started)
                 if outcome.problem:
                     step["rejected"] = True
@@ -150,13 +151,19 @@ class AgentLoop:
         return reply
 
     @staticmethod
-    async def _run_tool(call: ToolCall, toolbox: OpenToolbox) -> ToolOutcome:
+    async def _run_tool(call: ToolCall, toolbox: OpenToolbox, seen: list[dict]) -> ToolOutcome:
         try:
             arguments = json.loads(call.arguments)
         except json.JSONDecodeError as error:
             return rejected(f"參數不是合法的 JSON：{error}")
         if not isinstance(arguments, dict):
             return rejected("參數必須是 JSON 物件")
+        if call.name == FETCH_TOOL and "url" in arguments:
+            address = known_address(arguments["url"], seen)
+            if address is None:
+                logger.warning("[Loop] Refused an address that neither the user nor a search gave")
+                return ToolOutcome(False, refusal(arguments["url"]))
+            arguments = {**arguments, "url": address}
         return await toolbox.call(call.name, arguments)
 
     @staticmethod

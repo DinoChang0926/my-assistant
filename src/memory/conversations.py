@@ -9,12 +9,23 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 from src.memory.turns import without_failed_calls
-from src.utils.text import shorten
+from src.utils.text import links_in_json, shorten
 
 logger = logging.getLogger(__name__)
 
 _STORED_RESULT_CHARACTERS = 500
 _NEW_CONVERSATION = "new_conversation"
+
+
+
+def _shortened_result(content: str) -> str:
+    """Keeps every link of a search, because the user may ask for one of them later."""
+    short = shorten(content, _STORED_RESULT_CHARACTERS)
+    if short == content or not content.startswith("{"):
+        return short
+    kept = links_in_json(short)
+    missing = [link for link in links_in_json(content) if link not in kept]
+    return "\n".join([short, *(f'"href": {json.dumps(link, ensure_ascii=False)}' for link in missing)])
 
 
 class ConversationStore:
@@ -44,7 +55,7 @@ class ConversationStore:
     async def _append(self, session_id: str, turn: dict, source: str, steps: Sequence[dict]) -> None:
         [(key, messages)] = turn.items()
         stored = [
-            {**message, "content": shorten(message["content"], _STORED_RESULT_CHARACTERS)}
+            {**message, "content": _shortened_result(message["content"])}
             if message["role"] == "tool" else message
             for message in messages
         ]

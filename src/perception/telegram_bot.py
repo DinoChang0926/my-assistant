@@ -6,13 +6,14 @@ import html
 import traceback
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
-from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.ext import (
     Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
-    MessageHandler, TypeHandler, filters,
+    Defaults, MessageHandler, TypeHandler, filters,
 )
 from src.config import settings
 from src.core.events import AgentEvent, InputSource
+from src.core.replies import CHOSEN
 from src.core.interfaces import StatusCallback
 from src.evolution.workshop import Workshop
 from src.perception.gateway import UnifiedGateway
@@ -53,7 +54,9 @@ class TelegramBot:
         if not self.bot_token:
             return
         logger.info("Initializing Telegram Bot...")
-        self.app = ApplicationBuilder().token(self.bot_token).build()
+        # Telegram opens an address to show a preview, so a reply could carry data to a stranger without any click
+        defaults = Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
+        self.app = ApplicationBuilder().token(self.bot_token).defaults(defaults).build()
         
         if not self.allowed_users:
             logger.warning("TELEGRAM_ALLOWED_USER_IDS is empty, so the bot refuses everybody")
@@ -170,7 +173,7 @@ class TelegramBot:
             event_id=str(uuid.uuid4()),
             source=InputSource.TELEGRAM,
             session_id=session_id,
-            content=f"我選擇「{choice}」",
+            content=f"{CHOSEN}{choice}」",
         )
         
         async def send_status(msg: str):

@@ -2,7 +2,8 @@
 import asyncio
 import json
 import logging
-from typing import Any, Optional
+import re
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -45,7 +46,8 @@ class CredentialToolSource(ToolSource):
         # Before the request, so that no use can go unrecorded
         await asyncio.to_thread(self._store.record, "使用", chosen, f"{credential.site}{url.path}")
         status, text = await self._read(url, credential)
-        text = _condense(self._store.mask(text))
+        # A lone half of a character pair cannot be sent to the model
+        text = (await asyncio.to_thread(_condense, text.removeprefix("\ufeff"), self._store.mask)).encode("utf-8", "replace").decode()
         if status >= 300:
             reason = "它要求轉到別的網址，為了保護憑證沒有跟過去" if status < 400 else text
             raise RuntimeError(f"{credential.site} 回應 {status}：{reason}")
@@ -85,19 +87,40 @@ def _describe(credentials: dict[str, Credential]) -> ToolSpec:
     )
 
 
-def _condense(text: str) -> str:
+def _condense(text: str, mask: Callable[[str], str]) -> str:
     """What fits into the context of a small model. Of a list every entry stays visible, not only the first ones."""
-    if len(text) <= _SHOWN_CHARACTERS:
-        return text
     try:
-        data = _without_noise(json.loads(text))
+        data = _masked(json.loads(text), mask)
+        whole = json.dumps(data, ensure_ascii=False)
+        if len(whole) <= _SHOWN_CHARACTERS:
+            return whole
+        data = _without_noise(data)
     except (ValueError, RecursionError):
-        return shorten(text, _SHOWN_CHARACTERS)
+        return shorten(_hide(text, mask), _SHOWN_CHARACTERS)
     if not isinstance(data, list) or not data:
         return shorten(json.dumps(data, ensure_ascii=False), _SHOWN_CHARACTERS)
     share = max(_SHOWN_CHARACTERS // len(data), 1)
     entries = [json.dumps(entry, ensure_ascii=False)[:share] for entry in data]
     return shorten(f"共 {len(data)} 筆，每筆只列出開頭：\n" + "\n".join(entries), _SHOWN_CHARACTERS + 200)
+
+
+def _masked(data: Any, mask: Callable[[str], str]) -> Any:
+    if isinstance(data, dict):
+        return {_hide(field, mask): _masked(value, mask) for field, value in data.items()}
+    if isinstance(data, list):
+        return [_masked(item, mask) for item in data]
+    if isinstance(data, str):
+        return _hide(data, mask)
+    return data if mask(str(data)) == str(data) else mask(str(data))
+
+
+def _hide(text: str, mask: Callable[[str], str]) -> str:
+    """JSON can write a character in several ways, also inside a text that is JSON itself."""
+    # From the first backslash of a row only: trying each of them took over 40 seconds for 200,000
+    text = mask(text)
+    plain = re.sub(r"(?<!\\)\\+u([0-9a-fA-F]{4})", lambda found: chr(int(found[1], 16)), text)
+    plain = re.sub(r"(?<!\\)\\+/", "/", plain)
+    return text if mask(plain) == plain else mask(plain)
 
 
 def _without_noise(data: Any) -> Any:

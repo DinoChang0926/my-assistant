@@ -29,7 +29,7 @@ def main(arguments: list[str], root: Path = ROOT) -> int:
         if options.command == "init":
             _create_key(env_path, settings.CREDENTIAL_PRIVATE_KEY)
         elif options.command == "set":
-            credential = store.put(options.name, options.site, _ask_value(), options.header)
+            credential = store.put(options.name, options.site, _ask_value(options.stdin), options.header)
             print(f"已加密存好 {options.name}，只會送到 {credential.site}。")
         elif options.command == "remove":
             store.remove(options.name)
@@ -55,6 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     put.add_argument("name", help="名稱，助理看得到，例如 github")
     put.add_argument("site", help="只會送到這個網站，例如 api.github.com")
     put.add_argument("--header", default=DEFAULT_HEADER, help="放在哪個標頭，預設是 Authorization: Bearer")
+    put.add_argument("--stdin", action="store_true", help="從標準輸入讀取憑證，給程式使用")
     commands.add_parser("remove", help="刪除憑證").add_argument("name")
     commands.add_parser("list", help="列出名稱與網站")
     commands.add_parser("log", help="列出更換與使用紀錄")
@@ -69,9 +70,14 @@ def _create_key(env_path: Path, existing: str | None) -> None:
     print("金鑰已寫入 .env。使用 Docker 時請執行 docker compose up -d --build，助理才會拿到它。")
 
 
-def _ask_value() -> str:
+def _ask_value(from_stdin: bool) -> str:
     # Not an argument, because those stay in the history of the terminal
-    return getpass.getpass("憑證（輸入時不會顯示）：") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    if not sys.stdin.isatty():
+        # [推論] For example Git Bash on Windows
+        raise CredentialError("這個終端機不能隱藏輸入的內容，請改用 PowerShell")
+    return getpass.getpass("憑證（輸入時不會顯示）：")
 
 
 def _show(store: CredentialStore) -> None:

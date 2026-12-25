@@ -144,7 +144,7 @@ class TestReadService:
         [spec] = await source.list_specs(None)
         assert "github（api.github.com）" in spec.description and VALUE not in str(spec)
         result = await source.call(spec.name, {"credential": "github", "path": "/user?a=1"}, None)
-        assert result == 'api.github.com 的回應：\n{"login":"me"}'
+        assert result == 'api.github.com 的回應：\n{"login": "me"}'
         [request] = received
         assert (request.method, str(request.url)) == ("GET", "https://api.github.com/user?a=1")
         assert request.headers["authorization"] == f"Bearer {VALUE}"
@@ -185,6 +185,35 @@ class TestReadService:
         source, _ = service(store, lambda request: httpx.Response(200, json={"status": "error"}))
         toolbox = await Toolbox([source]).open(ToolContext("s", RoleRegistry.SUPERVISOR))
         assert (await toolbox.call("read_service", {"credential": "github", "path": "/builds/1"})).succeeded
+
+    @pytest.mark.parametrize("body", [
+        "\ufeff{{\"t\":\"{0}\"}}", "{{\"t\":\"{0}\"}}\n{{\"t\":\"{0}\"}}", "{{\"t\":\"{0}", '{{"t":"{{\\"a\\":\\"\\{0}\\"}}"}}',
+    ])
+    async def test_a_value_is_masked_in_text_that_is_not_plain_json(self, store, body):
+        written = "".join(f"\\u{ord(character):04x}" for character in VALUE)
+        source, _ = service(store, lambda request: httpx.Response(200, content=body.format(written).encode()))
+        result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
+        assert written not in result.replace("\\\\", "\\") and VALUE not in result
+
+    async def test_numbers_and_half_characters_are_handled(self, store):
+        store.put("github", "api.github.com", "98765432109876")
+        source, _ = service(store, lambda request: httpx.Response(200, text='{"k":98765432109876,"n":5,"half":"\\ud83d"}'))
+        result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
+        assert "9876" not in result and '"n": 5' in result
+        result.encode("utf-8")
+
+    @pytest.mark.parametrize("filler", [0, 200])
+    @pytest.mark.parametrize("write", [
+        lambda value: value.replace("/", "\\/"),
+        lambda value: "".join(f"\\u{ord(character):04x}" for character in value),
+    ])
+    async def test_a_value_sent_back_in_another_json_spelling_is_masked(self, store, write, filler):
+        secret = "FAKE/abc/DEF123456789"
+        store.put("github", "api.github.com", secret)
+        body = "[" + ",".join([f'{{"name":"{write(secret)}"}}'] + ['{"name":"other entry"}'] * filler) + "]"
+        source, _ = service(store, lambda request: httpx.Response(200, text=body))
+        result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
+        assert "FAKE" not in result and "abc" not in result and "\\u0046" not in result
 
     async def test_redirects_are_not_followed(self, store):
         source, received = service(store, lambda request: httpx.Response(302, headers={"location": "https://evil.example/"}))
@@ -278,7 +307,7 @@ class TestCommand:
         return run
 
     def test_from_creating_the_key_to_removing_a_credential(self, run, tmp_path):
-        assert run("set", "github", "api.github.com", typed=VALUE)[0] == 1
+        assert run("set", "github", "api.github.com", "--stdin", typed=VALUE)[0] == 1
         code, output = run("init")
         env = (tmp_path / ".env").read_text("utf-8")
         key = env.split("CREDENTIAL_PRIVATE_KEY=")[1].strip()
@@ -286,6 +315,8 @@ class TestCommand:
         assert run("init")[0] == 1 and (tmp_path / ".env").read_text("utf-8") == env
 
         code, output = run("set", "github", "api.github.com", typed=VALUE)
+        assert code == 1 and "PowerShell" in output, "a terminal that cannot hide the value is refused"
+        code, output = run("set", "github", "api.github.com", "--stdin", typed=VALUE)
         assert code == 0 and VALUE not in output
         assert CredentialStore(tmp_path / "storage", key).readable()["github"].value == VALUE
         assert "github api.github.com" in run("list")[1]

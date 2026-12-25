@@ -54,8 +54,8 @@ class CredentialStore:
         self._path = directory / "credentials.json"
         self._log_path = directory / "credential_log.json"
         self._private_key = private_key
-        self._known_version: Optional[tuple] = None
-        self._known_values: Optional[re.Pattern] = None
+        # The version of the file and the pattern for its values. Always replaced together, because threads share it
+        self._known: tuple[Optional[tuple], Optional[re.Pattern]] = (None, None)
 
     def names(self) -> list[str]:
         try:
@@ -109,19 +109,19 @@ class CredentialStore:
 
     def mask(self, text: str) -> str:
         """Replace every stored value. The log uses this too, so it must neither log nor raise."""
+        known = self._known
         try:
             status = self._path.stat()
             version = (status.st_mtime_ns, status.st_size)
-            if version != self._known_version:
+            if version != known[0]:
                 values = {spelling for found in self.readable().values() for spelling in spellings_of(found.value)}
                 # Longest first, so that a shorter one cannot leave the rest of a longer one behind.
                 # The model sometimes changes the case when it repeats a value
                 pattern = "|".join(map(re.escape, sorted(values, key=len, reverse=True)))
-                self._known_values = re.compile(pattern, re.IGNORECASE) if pattern else None
-                self._known_version = version
+                known = self._known = (version, re.compile(pattern, re.IGNORECASE) if pattern else None)
         except (OSError, ValueError, CredentialError):
             pass  # What was known before still counts
-        return self._known_values.sub(_MASK, text) if self._known_values else text
+        return known[1].sub(_MASK, text) if known[1] else text
 
     def _key(self) -> PrivateKey:
         if not self._private_key:
