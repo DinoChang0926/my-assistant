@@ -37,3 +37,12 @@ class UnifiedGateway:
             response = await self.orchestrator.execute(event, route_config, status_callback=status_callback)
             
             return response
+
+    async def start_over(self, session_id: str) -> bool:
+        """Forget the conversation so far. False while a message is being answered, whose turn would end up in the new one."""
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        if lock.locked():
+            return False
+        async with lock:
+            await self.orchestrator.start_over(session_id)
+        return True

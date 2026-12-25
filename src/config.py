@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     LLM_MAX_REPLY_TOKENS: int = 1024
     # "none" turns off Qwen3's thinking. Leave empty for servers that reject the field.
     LLM_REASONING_EFFORT: str = "none"
+    # Answers instead of the model above, which then only steps in when it fails. main.py knows the possible values.
+    CHAT_AGENT: str = ""
+    CHAT_AGENT_MODEL: str = "claude-haiku-5-5"
+    CHAT_AGENT_TIMEOUT_SECONDS: float = 45.0
     # Upper bound for one user message, including every tool call it triggers
     TURN_TIMEOUT_SECONDS: float = 180.0
 
@@ -25,6 +29,9 @@ class Settings(BaseSettings):
     CODING_AGENT_TIMEOUT_SECONDS: float = 300.0
     CLAUDE_CODE_OAUTH_TOKEN: Optional[str] = None
     ANTHROPIC_API_KEY: Optional[str] = None
+
+    # Decrypts storage/credentials.json. scripts/credential.py creates it
+    CREDENTIAL_PRIVATE_KEY: Optional[str] = None
 
     # Telegram Bot
     TELEGRAM_BOT_TOKEN: Optional[str] = None

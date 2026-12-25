@@ -8,7 +8,7 @@ from src.core.events import AgentEvent, AgentResponse
 from src.core.interfaces import ChatModelError, RouteConfig, StatusCallback, ToolContext
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
-from src.memory.redaction import redact_secrets, withhold_possible_secrets
+from src.memory.redaction import Mask, mask_messages, withhold_possible_secrets
 from src.tools.toolbox import OpenToolbox, Toolbox
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ class TaskOrchestrator:
         memory: LongTermMemory,
         max_turns: int,
         turn_timeout_seconds: float,
+        mask: Mask = str,
     ):
         self._loop = loop
         self._toolbox = toolbox
@@ -34,11 +35,13 @@ class TaskOrchestrator:
         self._memory = memory
         self._max_turns = max_turns
         self._turn_timeout_seconds = turn_timeout_seconds
+        self._mask = mask
 
     async def execute(
         self, event: AgentEvent, route_config: RouteConfig, status_callback: Optional[StatusCallback] = None
     ) -> AgentResponse:
         record = TurnRecord()
+        event = event.model_copy(update={"content": self._mask(event.content)})
         try:
             async with asyncio.timeout(self._turn_timeout_seconds):
                 await self._run_turn(event, route_config, status_callback, record)
@@ -53,11 +56,14 @@ class TaskOrchestrator:
             await self._store_failure(event, record, f"發生未預期的錯誤：{type(error).__name__}: {error}")
             raise
 
-        # The prompt forbids repeating passwords, but a small model still does it
-        stored = redact_secrets(record.messages)
+        # A tool may have found a value that was written down before it was stored as a credential
+        stored = mask_messages(record.messages, self._mask)
         await self._conversations.append(event.session_id, stored, event.source.value, record.steps)
         await self._memory.record_event(event.session_id, stored[0]["content"], stored[-1]["content"])
         return AgentResponse(content=stored[-1]["content"], tool_calls=record.executed, metadata={"session_id": event.session_id})
+
+    async def start_over(self, session_id: str) -> None:
+        await self._conversations.start_over(session_id)
 
     async def _run_turn(
         self,
@@ -69,7 +75,9 @@ class TaskOrchestrator:
         role = route_config.role
         toolbox = await self._toolbox.open(ToolContext(event.session_id, role, status_callback))
         memory = await self._memory.describe(event.session_id)
-        history = await self._conversations.recent_turns(event.session_id, self._max_turns)
+        turns = await self._conversations.recent_turns(event.session_id, self._max_turns)
+        # Everything is masked before it is shortened, because half of a value would not be recognised
+        history = [mask_messages(turn, self._mask) for turn in turns]
         await self._loop.run(
             system_prompt=_build_system_prompt(role.system_prompt, memory, toolbox),
             history=history,
@@ -95,7 +103,7 @@ class TaskOrchestrator:
         """Kept for examination only. The model never sees a failed turn again."""
         messages = record.messages or [{"role": "user", "content": event.content}]
         try:
-            stored = withhold_possible_secrets(redact_secrets([*messages, {"role": "assistant", "content": reason}]))
+            stored = withhold_possible_secrets(mask_messages([*messages, {"role": "assistant", "content": reason}], self._mask))
             await self._conversations.append_failed(event.session_id, stored, event.source.value, record.steps)
         except Exception as error:
             # The user must still learn why the turn failed

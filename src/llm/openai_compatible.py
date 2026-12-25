@@ -74,6 +74,7 @@ class OpenAICompatibleChatModel(ChatModel):
                 finish_reason=choice.get("finish_reason") or "stop",
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
+                model=self._model,
             )
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ChatModelError(f"模型服務的回應格式不符：{response.text[:_ERROR_BODY_LIMIT]}") from error

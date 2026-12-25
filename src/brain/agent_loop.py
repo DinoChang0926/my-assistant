@@ -2,10 +2,12 @@
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from src.brain.context_window import fit_messages
+from src.brain.known_addresses import FETCH_TOOL, known_address, refusal
 from src.core.interfaces import ChatModel, ChatModelError, ChatReply, ToolCall, ToolOutcome
+from src.core.replies import MAKE_TOOL, claims_making_started
 from src.tools.toolbox import OpenToolbox, rejected
 
 logger = logging.getLogger(__name__)
@@ -17,6 +19,11 @@ _CORRECTION_NUDGE = (
     "如果缺少的是只有使用者知道的資訊，就直接問使用者，不要自己編。）"
 )
 _CORRECTION_LIMIT_NUDGE = "（系統提示：{problems}。已經改正多次仍不符合格式，不要再呼叫工具。請說明沒有完成的事。）"
+_CLAIM_NUDGE = (
+    "（系統提示：你說已經開始製作，但是這一輪沒有呼叫 make_tool，所以什麼都沒有開始。"
+    "使用者這次是要求做工具時，現在呼叫 make_tool；不是的話，直接回答他的問題，不要說已經開始。）"
+)
+_NOTHING_STARTED = "沒有開始製作工具。可能是正在做別的工具，或不需要另外製作。需要的話，請再說一次想要的工具要做什麼。"
 # The same limit as the review loop of the development workflow: after three rounds a person has to look at it
 _MAX_REJECTED_ROUNDS = 3
 _TRUNCATED_MARK = "\n\n（回覆過長，已截斷）"
@@ -63,6 +70,7 @@ class AgentLoop:
         rejected_rounds = 0
         correction: list[dict] = []
         was_asked_to_correct = False
+        was_asked_to_start = False
         limit_nudge = _STEP_LIMIT_NUDGE
 
         for _ in range(self._max_steps):
@@ -76,6 +84,15 @@ class AgentLoop:
                     # Its apology is left out: with it, Qwen3 8B gave up again in 5 of 8 runs
                     correction = [_user_message(_CORRECTION_NUDGE.format(problems="；".join(advice)))]
                     continue
+                attempts = [step["succeeded"] for step in record.steps if step.get("name") == MAKE_TOOL]
+                if claims_making_started(reply.content) and True not in attempts:
+                    # Seen with Qwen3 8B: it repeats this answer from an earlier turn, and the user waits for nothing
+                    logger.warning("[Loop] The model claimed to make a tool, but none was started")
+                    if not attempts and not was_asked_to_start:
+                        was_asked_to_start = True
+                        correction = [_user_message(_CLAIM_NUDGE)]
+                        continue
+                    reply = replace(reply, content=_NOTHING_STARTED)
                 return self._finish(reply, record, problems)
             turn.append(_assistant_message(reply))
             problems, advice = {}, []
@@ -83,7 +100,7 @@ class AgentLoop:
                 step = {"kind": "tool", "name": call.name, "succeeded": None, "seconds": None}
                 record.steps.append(step)
                 started = time.monotonic()
-                outcome = await self._run_tool(call, toolbox)
+                outcome = await self._run_tool(call, toolbox, [*(message for old in history for message in old), *turn])
                 step["succeeded"], step["seconds"] = outcome.succeeded, _seconds_since(started)
                 if outcome.problem:
                     step["rejected"] = True
@@ -123,6 +140,10 @@ class AgentLoop:
         started = time.monotonic()
         try:
             reply = await self._model.complete(messages, specs, temperature)
+        except ChatModelError as error:
+            if error.instead_of:
+                step["instead_of"] = error.instead_of
+            raise
         finally:
             step["seconds"] = _seconds_since(started)
         step.update(
@@ -130,17 +151,26 @@ class AgentLoop:
             finish_reason=reply.finish_reason,
             prompt_tokens=reply.prompt_tokens,
             completion_tokens=reply.completion_tokens,
+            model=reply.model,
         )
+        if reply.instead_of:
+            step["instead_of"] = reply.instead_of
         return reply
 
     @staticmethod
-    async def _run_tool(call: ToolCall, toolbox: OpenToolbox) -> ToolOutcome:
+    async def _run_tool(call: ToolCall, toolbox: OpenToolbox, seen: list[dict]) -> ToolOutcome:
         try:
             arguments = json.loads(call.arguments)
         except json.JSONDecodeError as error:
             return rejected(f"參數不是合法的 JSON：{error}")
         if not isinstance(arguments, dict):
             return rejected("參數必須是 JSON 物件")
+        if call.name == FETCH_TOOL and "url" in arguments:
+            address = known_address(arguments["url"], seen)
+            if address is None:
+                logger.warning("[Loop] Refused an address that neither the user nor a search gave")
+                return ToolOutcome(False, refusal(arguments["url"]))
+            arguments = {**arguments, "url": address}
         return await toolbox.call(call.name, arguments)
 
     @staticmethod

@@ -6,13 +6,14 @@ import html
 import traceback
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
-from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.ext import (
     Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
-    MessageHandler, TypeHandler, filters,
+    Defaults, MessageHandler, TypeHandler, filters,
 )
 from src.config import settings
 from src.core.events import AgentEvent, InputSource
+from src.core.replies import CHOSEN
 from src.core.interfaces import StatusCallback
 from src.evolution.workshop import Workshop
 from src.perception.gateway import UnifiedGateway
@@ -53,7 +54,9 @@ class TelegramBot:
         if not self.bot_token:
             return
         logger.info("Initializing Telegram Bot...")
-        self.app = ApplicationBuilder().token(self.bot_token).build()
+        # Telegram opens an address to show a preview, so a reply could carry data to a stranger without any click
+        defaults = Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
+        self.app = ApplicationBuilder().token(self.bot_token).defaults(defaults).build()
         
         if not self.allowed_users:
             logger.warning("TELEGRAM_ALLOWED_USER_IDS is empty, so the bot refuses everybody")
@@ -61,6 +64,7 @@ class TelegramBot:
         # Handlers. The lower group runs first and covers every kind of update.
         self.app.add_handler(TypeHandler(Update, self.refuse_strangers), group=-1)
         self.app.add_handler(CommandHandler('start', self.handle_start))
+        self.app.add_handler(CommandHandler('new', self.handle_new))
         self.app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_message))
         self.app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
         self.app.add_handler(CallbackQueryHandler(self.handle_callback_query))
@@ -114,7 +118,22 @@ class TelegramBot:
         logger.info(f"Command /start received from {update.effective_user.id}")
         await update.message.reply_text(
             "您好！我是您的 AI 助理。您可以直接與我對話，我可以搜尋網頁、管理行事曆與提醒，並記住重要的事。"
+            "想從空白的對話重新開始時，輸入 /new。"
         )
+
+    async def handle_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat_id = update.effective_chat.id
+        logger.info("Command /new received from %s", chat_id)
+        try:
+            started = await self.gateway.start_over(f"telegram_{chat_id}")
+        except OSError as error:
+            logger.error("Could not start a new conversation: %s", type(error).__name__)
+            await context.bot.send_message(chat_id=chat_id, text=f"⚠️ 沒有清空對話（{type(error).__name__}），請再試一次。")
+            return
+        await context.bot.send_message(chat_id=chat_id, text=(
+            "已經重新開始，我不會再看到之前的對話。你要我記住的事、憑證和自製工具都還在。"
+            if started else "⏳ 上一則訊息仍在處理中，對話還沒有清空。請等它回覆後再輸入 /new。"
+        ))
 
     async def handle_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle Inline Keyboard button clicks."""
@@ -154,7 +173,7 @@ class TelegramBot:
             event_id=str(uuid.uuid4()),
             source=InputSource.TELEGRAM,
             session_id=session_id,
-            content=f"我選擇「{choice}」",
+            content=f"{CHOSEN}{choice}」",
         )
         
         async def send_status(msg: str):

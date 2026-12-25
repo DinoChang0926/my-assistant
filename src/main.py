@@ -12,13 +12,15 @@ from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.config import settings
-from src.core.interfaces import CodingAgent
+from src.core.interfaces import ChatModel, CodingAgent
 from src.evolution.approvals import Questions
 from src.evolution.assignments import INSTRUCTIONS
 from src.evolution.sandbox import Sandbox
 from src.evolution.store import ToolStore
 from src.evolution.workshop import Workshop
+from src.llm.agent_chat_model import AgentChatModel
 from src.llm.claude_cli import ClaudeCli
+from src.llm.fallback import FallbackChatModel
 from src.llm.openai_compatible import OpenAICompatibleChatModel
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
@@ -26,27 +28,32 @@ from src.perception import rest_api
 from src.perception.gateway import UnifiedGateway
 from src.perception.scheduler import SchedulerService
 from src.perception.telegram_bot import TelegramBot
+from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
 from src.tools.registry import ToolRegistry
 from src.tools.self_made_source import SelfMadeToolSource
 from src.tools.toolbox import Toolbox
-from src.utils.recent_logs import RecentLogs
+from src.utils.credentials import CredentialStore
+from src.utils.recent_logs import MaskedFormatter, RecentLogs
 
 MCP_BASE_URL = "http://127.0.0.1:8001"
 
 os.makedirs(settings.SESSION_STORAGE_PATH, exist_ok=True)
-recent_logs = RecentLogs(secrets=(
+credentials = CredentialStore(Path(settings.SESSION_STORAGE_PATH), settings.CREDENTIAL_PRIVATE_KEY)
+recent_logs = RecentLogs(mask=credentials.mask, secrets=(
     settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY, settings.CLAUDE_CODE_OAUTH_TOKEN, settings.ANTHROPIC_API_KEY,
+    settings.CREDENTIAL_PRIVATE_KEY,
 ))
+log_handlers = [
+    logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
+    logging.StreamHandler(sys.stdout),
+]
+for log_handler in log_handlers:
+    log_handler.setFormatter(MaskedFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", credentials.mask))
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
-        logging.StreamHandler(sys.stdout),
-        recent_logs,
-    ],
+    handlers=[*log_handlers, recent_logs],
 )
 # httpx logs every request URL, and Telegram puts the bot token in the URL.
 for noisy_logger in ("httpcore", "httpx", "mcp"):
@@ -63,36 +70,31 @@ async def lifespan(app: FastAPI):
     # uvicorn keeps its messages from the root logger, and errors in a request are among them
     logging.getLogger("uvicorn").addHandler(recent_logs)
     storage_path = Path(settings.SESSION_STORAGE_PATH)
-    model = OpenAICompatibleChatModel(
-        base_url=settings.LLM_BASE_URL,
-        model=settings.LLM_MODEL,
-        api_key=settings.LLM_API_KEY,
-        max_reply_tokens=settings.LLM_MAX_REPLY_TOKENS,
-        reasoning_effort=settings.LLM_REASONING_EFFORT,
-    )
-    logger.info("Model backend: %s at %s", settings.LLM_MODEL, settings.LLM_BASE_URL)
+    model = _chat_model(storage_path)
 
     registry = ToolRegistry()
     await registry.refresh()
-    sources = [registry, McpToolSource(f"{MCP_BASE_URL}/sse")]
+    sources = [registry, CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse")]
     workshop = tool_store = None
     if settings.self_made_tools_enabled:
         tool_store = ToolStore(storage_path / "self_made_tools")
         sandbox = Sandbox(settings.SANDBOX_SOCKET)
         questions = Questions(storage_path / "self_made_tools" / "questions.json")
-        workshop = Workshop(_coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)))
+        workshop = Workshop(
+            _coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)), mask=credentials.mask)
         # Last, so a self-made tool can never take the place of another one
-        sources.append(SelfMadeToolSource(tool_store, sandbox, workshop))
-    toolbox = Toolbox(sources)
+        sources.append(SelfMadeToolSource(tool_store, sandbox, workshop, credentials.readable))
+    toolbox = Toolbox(sources, credentials.mask)
 
     conversations = ConversationStore(storage_path / "conversations")
     orchestrator = TaskOrchestrator(
         loop=AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
         toolbox=toolbox,
         conversations=conversations,
-        memory=LongTermMemory(storage_path),
+        memory=LongTermMemory(storage_path, credentials.mask),
         max_turns=settings.SESSION_MAX_TURNS,
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
+        mask=credentials.mask,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
     rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs, workshop, tool_store)
@@ -127,14 +129,44 @@ async def lifespan(app: FastAPI):
                 logger.exception("Error stopping %s", component_name)
 
 
+def _chat_model(storage_path: Path) -> ChatModel:
+    local = OpenAICompatibleChatModel(
+        base_url=settings.LLM_BASE_URL,
+        model=settings.LLM_MODEL,
+        api_key=settings.LLM_API_KEY,
+        max_reply_tokens=settings.LLM_MAX_REPLY_TOKENS,
+        reasoning_effort=settings.LLM_REASONING_EFFORT,
+    )
+    logger.info("Model backend: %s at %s", settings.LLM_MODEL, settings.LLM_BASE_URL)
+    if not settings.CHAT_AGENT:
+        return local
+    if settings.CHAT_AGENT != "claude":
+        raise ValueError("CHAT_AGENT in .env is unknown. Supported: claude")
+    if not _claude_credentials(storage_path):
+        logger.warning("CHAT_AGENT is set, but .env has no sign-in for it. It only works if Claude is signed in on this computer.")
+
+    def agent_with(instructions: str) -> CodingAgent:
+        # The conversation is already stored by the assistant itself
+        return ClaudeCli(
+            settings.CHAT_AGENT_MODEL, instructions, (storage_path / "chat_agent").resolve(), _claude_credentials(storage_path),
+            keeps_conversations=False, timeout_seconds=settings.CHAT_AGENT_TIMEOUT_SECONDS,
+        )
+
+    logger.info("Conversations go to %s first, the model above is the backup", settings.CHAT_AGENT_MODEL)
+    return FallbackChatModel(AgentChatModel(settings.CHAT_AGENT_MODEL, agent_with), local)
+
+
 def _coding_agent(storage_path: Path) -> CodingAgent:
-    """The only place that knows which agents exist."""
+    """Together with _chat_model the only place that knows which agents exist."""
     if settings.CODING_AGENT == "claude":
-        return _claude(storage_path)
+        return ClaudeCli(
+            settings.CODING_AGENT_MODEL, INSTRUCTIONS, (storage_path / "coding_agent").resolve(), _claude_credentials(storage_path),
+            timeout_seconds=settings.CODING_AGENT_TIMEOUT_SECONDS,
+        )
     raise ValueError("Self-made tools need CODING_AGENT in .env. Supported: claude")
 
 
-def _claude(storage_path: Path) -> CodingAgent:
+def _claude_credentials(storage_path: Path) -> dict[str, str]:
     # According to its documentation Claude itself would prefer the key, which is billed separately
     if settings.CLAUDE_CODE_OAUTH_TOKEN:
         credentials = {"CLAUDE_CODE_OAUTH_TOKEN": settings.CLAUDE_CODE_OAUTH_TOKEN}
@@ -145,10 +177,7 @@ def _claude(storage_path: Path) -> CodingAgent:
     if credentials:
         # Its conversations have to outlive the container. [推論] Without credentials it needs its usual folder for the sign-in
         credentials["CLAUDE_CONFIG_DIR"] = str((storage_path / "claude").resolve())
-    return ClaudeCli(
-        settings.CODING_AGENT_MODEL, INSTRUCTIONS, (storage_path / "coding_agent").resolve(), credentials,
-        timeout_seconds=settings.CODING_AGENT_TIMEOUT_SECONDS,
-    )
+    return credentials
 
 
 async def _start_telegram(gateway: UnifiedGateway, workshop: Optional[Workshop]):
