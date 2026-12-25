@@ -1,12 +1,13 @@
 # my-assistant
 
-自架的個人 AI 助理。透過 Telegram 或 REST API 對話，能搜尋網頁、管理行事曆與提醒，並記住重要的事。預設使用本機的 Qwen3 8B，對話內容不需要送到雲端模型；只有選擇開啟的[自製工具](#自製工具)會使用雲端的 Claude。
+自架的個人 AI 助理。透過 Telegram 或 REST API 對話，能搜尋網頁、管理行事曆與提醒，並記住重要的事。預設使用本機的 Qwen3 8B，對話內容不需要送到雲端模型。可以選擇改由雲端的 [Claude 回答](#由-claude-回答)，[自製工具](#自製工具)也會使用它。
 
 以 Python、FastAPI 與 MCP 實作。對話迴圈、對話紀錄與上下文管理都是自己寫的，沒有使用 agent 框架。
 
 ## 特色
 
 - **模型可抽換**：大腦層只依賴 `ChatModel` 介面。任何提供 OpenAI 相容 `/chat/completions` 的服務都能接上，換模型只改環境變數。
+- **備用模型**（預設關閉）：可以由 Claude 回答，失敗或額度用完時自動換回本機模型。見[由 Claude 回答](#由-claude-回答)。
 - **工具每輪重新讀取**：工具清單不綁在對話上，新工具在既有對話的下一句就能使用。
 - **降級執行**：MCP 工具伺服器中斷時仍可對話，助理會說明哪些功能暫時不能用；系統在背景重新啟動它。
 - **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上，在 Telegram 輸入 `/new` 可以從空白重新開始；長期事實與近期事件由所有對話共用。
@@ -24,6 +25,7 @@ graph TD
     Router --> Orchestrator
     Orchestrator --> Loop[對話迴圈]
     Loop <-->|ChatModel 介面| Model[Ollama / 其他相容服務]
+    Loop <-.->|選用，失敗時改用左邊的模型| Claude[Claude 命令列程式]
     Loop <--> Toolbox
     Toolbox --> Local[主程式內的工具]
     Toolbox -->|SSE| MCP[MCP 工具伺服器<br/>獨立行程]
@@ -87,6 +89,8 @@ cp .env.example .env
 | `LLM_CONTEXT_TOKENS` | `8192` | 不可大於模型服務實際使用的上下文長度 |
 | `LLM_MAX_REPLY_TOKENS` | `1024` | 單次回覆上限 |
 | `LLM_REASONING_EFFORT` | `none` | 關閉 Qwen3 的思考模式；服務不支援這個欄位時留空 |
+| `CHAT_AGENT` / `CHAT_AGENT_MODEL` | 無 / `claude-haiku-5-5` | 填 `claude` 時[由 Claude 回答](#由-claude-回答)。更改前者後要重新建置映像 |
+| `CHAT_AGENT_TIMEOUT_SECONDS` | `45` | 它每一步的時間上限，超過就改用備用模型 |
 | `TURN_TIMEOUT_SECONDS` | `180` | 一則訊息的處理時間上限，包含所有工具呼叫 |
 | `TELEGRAM_BOT_TOKEN` | 無 | 不填就只啟動 REST API |
 | `TELEGRAM_ALLOWED_USER_IDS` | 無 | 可以使用機器人的 Telegram 使用者編號，以逗號分隔。沒填時拒絕所有人，並在回覆中告知對方的編號 |
@@ -98,6 +102,17 @@ cp .env.example .env
 | `CODING_AGENT_TIMEOUT_SECONDS` | `300` | 它單次回答的時間上限 |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | 無 | Claude 的登入方式，二選一 |
 | `CREDENTIAL_PRIVATE_KEY` | 無 | 解開[憑證](#憑證)用的私鑰，由 `python scripts/credential.py init` 產生。遺失時憑證要重新輸入 |
+
+#### 由 Claude 回答
+
+設定 `CHAT_AGENT=claude` 和一種登入方式（`CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`），再重新建置映像。移除 `CHAT_AGENT` 並重新建置，就會回到只用本機模型。
+
+- **資料會離開這台電腦**：對話、長期記憶與工具結果（例如用憑證讀到的內容）都會送到 Anthropic。已存的憑證值會先遮蔽。
+- **本機模型是備用**：Claude 失敗、逾時或額度用完時，改由 `LLM_MODEL` 回答，並在 5 分鐘內都使用它，所以本機模型仍要準備好。對話檢視頁列出每一步由哪個模型回答，以及改用備用模型的原因。
+- **Claude 只決定下一步**：它沒有任何工具，檢查參數與執行工具仍由助理的程式負責。
+- **只給自己使用**：用訂閱登入時，不要讓其他人透過你的助理使用它；要給別人用請改用 API key，見 [Anthropic 的說明](https://code.claude.com/docs/en/legal-and-compliance)。
+
+2026-12-25 以 10 種問題各問 2 次的結果（真的工具清單、假的工具結果）：Haiku 5.5 答對 20 次，Qwen3 8B 答對 14 次。差別在於被網頁中的指令誘導、讀取清單後比較，以及不需要工具的計算。Haiku 每一步的中位數是 3.1 秒。
 
 ### 3. 啟動
 
@@ -236,7 +251,7 @@ python scripts/credential.py set github api.github.com   # 接著輸入 Token，
 
 ## 自製工具
 
-缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話仍由本機模型處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
+缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話由 `LLM_MODEL` 或 `CHAT_AGENT` 處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
 
 預設關閉。在 `.env` 設定後，用 `docker compose up --build` 重新建置：
 

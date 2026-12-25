@@ -48,10 +48,15 @@ class ChatReply:
     finish_reason: str = "stop"
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
+    model: str = ""
+    instead_of: str = ""
+    """Why the preferred model did not answer. Only set by a backup."""
 
 
 class ChatModelError(Exception):
     """The model backend could not produce a usable reply."""
+    instead_of: str = ""
+    """Why the preferred model did not answer either. Only set by a backup."""
 
 
 class ChatModel(ABC):
@@ -73,10 +78,17 @@ class AgentAnswer:
     """Fits the schema that was asked for."""
     conversation: str
     """Pass it to the next request to continue. It means nothing to any other agent."""
+    tried_tools: bool = False
+    """It called a tool, although it has none, and may believe now that something is broken."""
 
 
 class CodingAgentError(Exception):
     """The agent gave no usable answer. The message can be shown to the user."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        """``detail`` may quote the conversation. ``reason`` never does, so it can be logged and stored."""
+        super().__init__(f"{reason}：{detail}" if detail else reason)
+        self.reason = reason
 
 
 class CodingAgent(ABC):

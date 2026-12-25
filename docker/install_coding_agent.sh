@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the command line program behind CODING_AGENT (see .env.example).
+# Installs the command line program behind CODING_AGENT or CHAT_AGENT (see .env.example).
 set -eu
 
 install_claude() {

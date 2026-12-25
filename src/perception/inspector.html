@@ -118,10 +118,12 @@ function showStep(step) {
     : OUTCOMES[step.outcome] + (step.finish_reason === "length" ? "，超過長度被截斷" : "");
   line.append(element("span", isBad ? "bad" : "good", outcome));
   const numbers = [];
+  if (step.model) numbers.push(step.model);
   if (step.prompt_tokens != null) numbers.push(`讀入 ${step.prompt_tokens}、產生 ${step.completion_tokens} tokens`);
   if (step.seconds != null) numbers.push(`${step.seconds} 秒`);
   line.append(element("span", "quiet", numbers.join("　")));
   item.append(line);
+  if (step.instead_of) section(item, "改用備用模型的原因", step.instead_of);
   if (isTool && step.arguments !== undefined) {
     section(item, "模型填的參數", readable(step.arguments), "pre");
     section(item, "工具的結果", readable(step.result), "pre");

@@ -109,7 +109,8 @@ def test_claude_continues_a_conversation():
 
 
 def test_the_answer_of_claude_is_read():
-    assert claude()._read(printed(structured_output={"source": "x"}), 0) == AgentAnswer({"source": "x"}, "s1")
+    assert claude()._read(printed(structured_output={"source": "x"}, num_turns=2), 0) == AgentAnswer({"source": "x"}, "s1")
+    assert claude()._read(printed(structured_output={"source": "x"}, num_turns=3), 0).tried_tools
 
 
 @pytest.mark.parametrize("fields, exit_code", [
@@ -120,5 +121,12 @@ def test_the_answer_of_claude_is_read():
     ({"result": "Failed to authenticate"}, 0),
 ])
 def test_a_failure_of_claude_is_not_an_answer(fields, exit_code):
-    with pytest.raises(CodingAgentError, match="Failed to authenticate"):
+    with pytest.raises(CodingAgentError, match="Failed to authenticate") as raised:
         claude()._read(printed(**fields), exit_code)
+    assert "Failed" not in raised.value.reason
+
+
+def test_the_status_of_a_failure_is_part_of_the_reason():
+    with pytest.raises(CodingAgentError) as raised:
+        claude()._read(printed(is_error=True, api_error_status=429, result="private"), 1)
+    assert raised.value.reason == "Claude 沒有完成（狀態碼 429）"

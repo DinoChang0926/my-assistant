@@ -140,6 +140,10 @@ class AgentLoop:
         started = time.monotonic()
         try:
             reply = await self._model.complete(messages, specs, temperature)
+        except ChatModelError as error:
+            if error.instead_of:
+                step["instead_of"] = error.instead_of
+            raise
         finally:
             step["seconds"] = _seconds_since(started)
         step.update(
@@ -147,7 +151,10 @@ class AgentLoop:
             finish_reason=reply.finish_reason,
             prompt_tokens=reply.prompt_tokens,
             completion_tokens=reply.completion_tokens,
+            model=reply.model,
         )
+        if reply.instead_of:
+            step["instead_of"] = reply.instead_of
         return reply
 
     @staticmethod

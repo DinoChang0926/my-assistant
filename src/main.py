@@ -12,13 +12,15 @@ from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.config import settings
-from src.core.interfaces import CodingAgent
+from src.core.interfaces import ChatModel, CodingAgent
 from src.evolution.approvals import Questions
 from src.evolution.assignments import INSTRUCTIONS
 from src.evolution.sandbox import Sandbox
 from src.evolution.store import ToolStore
 from src.evolution.workshop import Workshop
+from src.llm.agent_chat_model import AgentChatModel
 from src.llm.claude_cli import ClaudeCli
+from src.llm.fallback import FallbackChatModel
 from src.llm.openai_compatible import OpenAICompatibleChatModel
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
@@ -68,14 +70,7 @@ async def lifespan(app: FastAPI):
     # uvicorn keeps its messages from the root logger, and errors in a request are among them
     logging.getLogger("uvicorn").addHandler(recent_logs)
     storage_path = Path(settings.SESSION_STORAGE_PATH)
-    model = OpenAICompatibleChatModel(
-        base_url=settings.LLM_BASE_URL,
-        model=settings.LLM_MODEL,
-        api_key=settings.LLM_API_KEY,
-        max_reply_tokens=settings.LLM_MAX_REPLY_TOKENS,
-        reasoning_effort=settings.LLM_REASONING_EFFORT,
-    )
-    logger.info("Model backend: %s at %s", settings.LLM_MODEL, settings.LLM_BASE_URL)
+    model = _chat_model(storage_path)
 
     registry = ToolRegistry()
     await registry.refresh()
@@ -134,14 +129,44 @@ async def lifespan(app: FastAPI):
                 logger.exception("Error stopping %s", component_name)
 
 
+def _chat_model(storage_path: Path) -> ChatModel:
+    local = OpenAICompatibleChatModel(
+        base_url=settings.LLM_BASE_URL,
+        model=settings.LLM_MODEL,
+        api_key=settings.LLM_API_KEY,
+        max_reply_tokens=settings.LLM_MAX_REPLY_TOKENS,
+        reasoning_effort=settings.LLM_REASONING_EFFORT,
+    )
+    logger.info("Model backend: %s at %s", settings.LLM_MODEL, settings.LLM_BASE_URL)
+    if not settings.CHAT_AGENT:
+        return local
+    if settings.CHAT_AGENT != "claude":
+        raise ValueError("CHAT_AGENT in .env is unknown. Supported: claude")
+    if not _claude_credentials(storage_path):
+        logger.warning("CHAT_AGENT is set, but .env has no sign-in for it. It only works if Claude is signed in on this computer.")
+
+    def agent_with(instructions: str) -> CodingAgent:
+        # The conversation is already stored by the assistant itself
+        return ClaudeCli(
+            settings.CHAT_AGENT_MODEL, instructions, (storage_path / "chat_agent").resolve(), _claude_credentials(storage_path),
+            keeps_conversations=False, timeout_seconds=settings.CHAT_AGENT_TIMEOUT_SECONDS,
+        )
+
+    logger.info("Conversations go to %s first, the model above is the backup", settings.CHAT_AGENT_MODEL)
+    return FallbackChatModel(AgentChatModel(settings.CHAT_AGENT_MODEL, agent_with), local)
+
+
 def _coding_agent(storage_path: Path) -> CodingAgent:
-    """The only place that knows which agents exist."""
+    """Together with _chat_model the only place that knows which agents exist."""
     if settings.CODING_AGENT == "claude":
-        return _claude(storage_path)
+        return ClaudeCli(
+            settings.CODING_AGENT_MODEL, INSTRUCTIONS, (storage_path / "coding_agent").resolve(), _claude_credentials(storage_path),
+            timeout_seconds=settings.CODING_AGENT_TIMEOUT_SECONDS,
+        )
     raise ValueError("Self-made tools need CODING_AGENT in .env. Supported: claude")
 
 
-def _claude(storage_path: Path) -> CodingAgent:
+def _claude_credentials(storage_path: Path) -> dict[str, str]:
     # According to its documentation Claude itself would prefer the key, which is billed separately
     if settings.CLAUDE_CODE_OAUTH_TOKEN:
         credentials = {"CLAUDE_CODE_OAUTH_TOKEN": settings.CLAUDE_CODE_OAUTH_TOKEN}
@@ -152,10 +177,7 @@ def _claude(storage_path: Path) -> CodingAgent:
     if credentials:
         # Its conversations have to outlive the container. [推論] Without credentials it needs its usual folder for the sign-in
         credentials["CLAUDE_CONFIG_DIR"] = str((storage_path / "claude").resolve())
-    return ClaudeCli(
-        settings.CODING_AGENT_MODEL, INSTRUCTIONS, (storage_path / "coding_agent").resolve(), credentials,
-        timeout_seconds=settings.CODING_AGENT_TIMEOUT_SECONDS,
-    )
+    return credentials
 
 
 async def _start_telegram(gateway: UnifiedGateway, workshop: Optional[Workshop]):
