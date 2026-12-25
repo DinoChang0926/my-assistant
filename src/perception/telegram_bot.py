@@ -61,6 +61,7 @@ class TelegramBot:
         # Handlers. The lower group runs first and covers every kind of update.
         self.app.add_handler(TypeHandler(Update, self.refuse_strangers), group=-1)
         self.app.add_handler(CommandHandler('start', self.handle_start))
+        self.app.add_handler(CommandHandler('new', self.handle_new))
         self.app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_message))
         self.app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
         self.app.add_handler(CallbackQueryHandler(self.handle_callback_query))
@@ -114,7 +115,22 @@ class TelegramBot:
         logger.info(f"Command /start received from {update.effective_user.id}")
         await update.message.reply_text(
             "您好！我是您的 AI 助理。您可以直接與我對話，我可以搜尋網頁、管理行事曆與提醒，並記住重要的事。"
+            "想從空白的對話重新開始時，輸入 /new。"
         )
+
+    async def handle_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat_id = update.effective_chat.id
+        logger.info("Command /new received from %s", chat_id)
+        try:
+            started = await self.gateway.start_over(f"telegram_{chat_id}")
+        except OSError as error:
+            logger.error("Could not start a new conversation: %s", type(error).__name__)
+            await context.bot.send_message(chat_id=chat_id, text=f"⚠️ 沒有清空對話（{type(error).__name__}），請再試一次。")
+            return
+        await context.bot.send_message(chat_id=chat_id, text=(
+            "已經重新開始，我不會再看到之前的對話。你要我記住的事、憑證和自製工具都還在。"
+            if started else "⏳ 上一則訊息仍在處理中，對話還沒有清空。請等它回覆後再輸入 /new。"
+        ))
 
     async def handle_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle Inline Keyboard button clicks."""

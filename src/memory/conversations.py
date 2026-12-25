@@ -14,6 +14,7 @@ from src.utils.text import shorten
 logger = logging.getLogger(__name__)
 
 _STORED_RESULT_CHARACTERS = 500
+_NEW_CONVERSATION = "new_conversation"
 
 
 class ConversationStore:
@@ -21,6 +22,7 @@ class ConversationStore:
     Complete turns are stored under "messages". They are the history given to the model, without failed tool calls.
     Failed turns are stored under "failed_messages", for people to examine. They never become history,
     so history never ends in an unanswered tool call.
+    A line with "new_conversation" hides everything before it from the model. Nothing is deleted.
     """
 
     def __init__(self, directory: Path):
@@ -52,6 +54,11 @@ class ConversationStore:
         )
         await asyncio.to_thread(self._write_line, self._path(session_id), line)
 
+    async def start_over(self, session_id: str) -> None:
+        """The next turn starts without history. A mark in the file, so it also holds after a restart."""
+        line = json.dumps({"time": datetime.now().isoformat(timespec="seconds"), _NEW_CONVERSATION: True})
+        await asyncio.to_thread(self._write_line, self._path(session_id), line)
+
     def _path(self, session_id: str) -> Path:
         # Session ids come from API callers, so they never become part of a path.
         return self._directory / f"{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:32]}.jsonl"
@@ -60,14 +67,19 @@ class ConversationStore:
     def _read(cls, path: Path, limit: int) -> list[list[dict]]:
         if not path.exists():
             return []
-        turns = deque((turn for turn in cls._read_lines(path) if "messages" in turn), maxlen=limit)
+        turns: deque[dict] = deque(maxlen=limit)
+        for turn in cls._read_lines(path):
+            if _NEW_CONVERSATION in turn:
+                turns.clear()
+            elif "messages" in turn:
+                turns.append(turn)
         return [without_failed_calls(turn) for turn in turns]
 
     def _read_all(self, limit: int) -> list[dict]:
         turns = [
             {**turn, "conversation": path.stem[:8]}
             for path in self._directory.glob("*.jsonl")
-            for turn in deque(self._read_lines(path), maxlen=limit)
+            for turn in deque((turn for turn in self._read_lines(path) if _NEW_CONVERSATION not in turn), maxlen=limit)
         ]
         # Reversed first, so that turns of the same second also end up newest first
         return sorted(reversed(turns), key=lambda turn: turn.get("time", ""), reverse=True)[:limit]
@@ -80,7 +92,7 @@ class ConversationStore:
                     turn = json.loads(line)
                 except json.JSONDecodeError:
                     turn = None
-                if isinstance(turn, dict) and ("messages" in turn or "failed_messages" in turn):
+                if isinstance(turn, dict) and not turn.keys().isdisjoint(("messages", "failed_messages", _NEW_CONVERSATION)):
                     yield turn
                 else:
                     logger.warning("[Conversations] Skipping unreadable line %d of %s", number, path.name)

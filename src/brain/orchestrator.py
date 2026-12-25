@@ -62,6 +62,9 @@ class TaskOrchestrator:
         await self._memory.record_event(event.session_id, stored[0]["content"], stored[-1]["content"])
         return AgentResponse(content=stored[-1]["content"], tool_calls=record.executed, metadata={"session_id": event.session_id})
 
+    async def start_over(self, session_id: str) -> None:
+        await self._conversations.start_over(session_id)
+
     async def _run_turn(
         self,
         event: AgentEvent,

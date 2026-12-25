@@ -1,5 +1,6 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,8 @@ from src.core.interfaces import ChatModel, ChatModelError
 from src.core.replies import MAKING_STARTED
 from src.memory.conversations import ConversationStore
 from src.memory.long_term import LongTermMemory
+from src.perception.gateway import UnifiedGateway
+from src.perception.telegram_bot import TelegramBot
 from src.perception.turn_view import describe_turn
 from src.tools.toolbox import Toolbox
 from tests.fakes import FakeToolSource, ScriptedChatModel, calls, says
@@ -172,3 +175,35 @@ async def test_a_refused_tool_is_not_reported_as_started(tmp_path):
     model = ScriptedChatModel(calls("make_tool"), says(MAKING_STARTED))
     response = await send(build(tmp_path, model, FakeToolSource(make_tool={"status": "error"})), "做一個工具")
     assert response.content.startswith("沒有開始製作工具") and len(model.requests) == 2
+
+
+async def test_new_in_telegram_starts_without_history_but_not_during_a_turn(tmp_path):
+    sent, answering, may_answer = [], asyncio.Event(), asyncio.Event()
+
+    async def send_message(chat_id, text):
+        sent.append(text)
+
+    class SlowModel(ScriptedChatModel):
+        async def complete(self, *request):
+            answering.set()
+            await may_answer.wait()
+            return await super().complete(*request)
+
+    model = SlowModel(says("first"), says("second"))
+    gateway = UnifiedGateway(IntentClassifier(), build(tmp_path, model))
+    bot = TelegramBot(gateway)
+    update, context = SimpleNamespace(effective_chat=SimpleNamespace(id=1)), SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+
+    def ask(text):
+        return gateway.process(AgentEvent(event_id="e", source=InputSource.TELEGRAM, session_id="telegram_1", content=text))
+
+    running = asyncio.create_task(ask("one"))
+    await answering.wait()
+    await bot.handle_new(update, context)
+    assert "還沒有清空" in sent[-1]
+    may_answer.set()
+    await running
+    await bot.handle_new(update, context)
+    assert "已經重新開始" in sent[-1]
+    await ask("two")
+    assert [message["content"] for message in model.requests[1]["messages"][1:]] == ["two"]

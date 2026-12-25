@@ -9,7 +9,7 @@
 - **模型可抽換**：大腦層只依賴 `ChatModel` 介面。任何提供 OpenAI 相容 `/chat/completions` 的服務都能接上，換模型只改環境變數。
 - **工具每輪重新讀取**：工具清單不綁在對話上，新工具在既有對話的下一句就能使用。
 - **降級執行**：MCP 工具伺服器中斷時仍可對話，助理會說明哪些功能暫時不能用；系統在背景重新啟動它。
-- **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上；長期事實與近期事件由所有對話共用。
+- **兩種記憶**：每個對話有自己的紀錄，重新啟動後接得上，在 Telegram 輸入 `/new` 可以從空白重新開始；長期事實與近期事件由所有對話共用。
 - **自我修正**：工具參數填錯時，由程式退回並要求模型改正，不會失敗一次就放棄。
 - **憑證不外露**：在對話之外加密存放，由程式在使用時解密並附上，模型只看得到名稱。見[憑證](#憑證)。
 - **自己做工具**（預設關閉）：依你的要求由 Claude 寫程式，在隔離環境實際執行，經你核准才啟用。見[自製工具](#自製工具)。
@@ -393,6 +393,7 @@ docker compose -f tests/sandbox/docker-compose.yml down -v
 - **助理忘記前面的對話**：用 `ollama ps` 確認 `CONTEXT` 不小於 `LLM_CONTEXT_TOKENS`。
 - **外部工具不能用**：呼叫 `/skills` 查看 `unavailable_sources`，並在 `storage/debug.log` 搜尋 `[MCP]`。
 - **想知道助理為什麼那樣回答**：開啟[對話檢視](#對話檢視)，展開那一則訊息。
+- **助理重複之前的做法或回覆**：小模型容易照著舊對話做。在 Telegram 輸入 `/new` 重新開始。舊對話不會刪除，仍可在對話檢視頁查看。
 - **查詢一則訊息用了哪些工具**：在 `storage/debug.log` 搜尋 `[Tool]`，或看 `/chat` 回應的 `tool_calls`。
 - **Telegram 回覆「只提供給指定的使用者」**：把回覆中的編號填進 `TELEGRAM_ALLOWED_USER_IDS` 後重新啟動。
 - **憑證不能用**：執行 `python scripts/credential.py list`。顯示「金鑰不同」時，換回原本的 `CREDENTIAL_PRIVATE_KEY`，或重新輸入憑證。助理沒有 `read_service` 工具時，先執行 `docker compose up -d --build` 讓它拿到金鑰。舊版存在 `storage/.secrets.enc`、系統憑證管理員或 `CREDENTIAL_{服務}_{帳號}` 的憑證不會自動搬移，請重新輸入。
