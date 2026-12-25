@@ -37,7 +37,7 @@ class ToolStore:
 
     def enable(self, name: str, version: int) -> None:
         """Only called after the user approved exactly this version."""
-        self._read_version(name, version)
+        self.read_version(name, version)
         with update_json(self._index, {}) as index:
             entry = index.setdefault(name, {"enabled": None, "approved": {}})
             entry["enabled"] = version
@@ -58,7 +58,7 @@ class ToolStore:
             if entry["enabled"] is None or str(entry["enabled"]) not in entry["approved"]:
                 continue
             try:
-                tools.append(self._read_version(name, entry["enabled"]))
+                tools.append(self.read_version(name, entry["enabled"]))
             except (OSError, ValueError) as error:
                 logger.error("[Workshop] Tool %s cannot be read: %s", name, type(error).__name__)
         return tools
@@ -84,7 +84,7 @@ class ToolStore:
     def _job_path(self, job_id: str) -> Path:
         return self._root / "jobs" / f"{job_id}.json"
 
-    def _read_version(self, name: str, version: int) -> dict:
+    def read_version(self, name: str, version: int) -> dict:
         tool = json.loads((self._root / "tools" / name / f"{version}.json").read_text("utf-8"))
         if not isinstance(tool, dict) or not _FIELDS_IN_USE <= tool.keys():
             raise ValueError(f"Version {version} of {name} is incomplete")

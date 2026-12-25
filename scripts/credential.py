@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.config import Settings  # noqa: E402
-from src.utils.credentials import FILE_NAME, CredentialError, CredentialStore  # noqa: E402
+from src.utils.credentials import FILE_NAME, TOOLS_REPO_CREDENTIAL, CredentialError, CredentialStore  # noqa: E402
 
 _PASSWORD_NAME = "CREDENTIAL_PASSWORD"
 
@@ -60,6 +60,9 @@ def _show(store: CredentialStore, shared_file: Path) -> None:
         raise CredentialError(f"找不到 {shared_file}，請確認 KeePassXC 的分享設定，再存檔一次")
     for name, credential in store.readable().items():
         print(name, credential.site)
+    reserved = store.for_program(TOOLS_REPO_CREDENTIAL)
+    if reserved:
+        print(TOOLS_REPO_CREDENTIAL, reserved.site, "（只用來存放自製工具，模型不能使用）")
     for name, reason in store.problems().items():
         print(f"{name or '（沒有名稱）'} 不能使用：{reason}")
 
