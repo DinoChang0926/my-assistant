@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Awaitable, Callable, Optional
 
 from src.core.interfaces import AgentAnswer, CodingAgent, CodingAgentError, StatusCallback, ToolContext
+from src.core.replies import MAKE_TOOL
 from src.core.roles import RoleRegistry
 from src.evolution.approvals import BY_TEXT, Questions
 from src.evolution.assignments import (
@@ -28,7 +29,7 @@ from src.tools.toolbox import Toolbox
 
 logger = logging.getLogger(__name__)
 
-MAKE_TOOL, CHOOSE_TOOL_VERSION = "make_tool", "choose_tool_version"
+CHOOSE_TOOL_VERSION = "choose_tool_version"
 VERSIONS = 3
 _ANSWERS = 3
 _MESSAGE_LIMIT = 3500
