@@ -108,6 +108,7 @@ cp .env.example .env
 | `SESSION_MAX_TURNS` | `10` | 最多帶入幾輪歷史對話 |
 | `COMPOSE_PROFILES` | 無 | 填 `self-made-tools` 開啟[自製工具](#自製工具) |
 | `CODING_AGENT` / `CODING_AGENT_MODEL` | 無 / `sonnet` | 寫工具的命令列程式與模型，目前支援 `claude`。更改前者後要重新建置映像 |
+| `TOOLS_REPO` | 無 | [存放自製工具](#存進-github)的私有 repo，格式是 `帳號/名稱` |
 | `CODING_AGENT_TIMEOUT_SECONDS` | `300` | 它單次回答的時間上限 |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | 無 | Claude 的登入方式，二選一 |
 | `CREDENTIAL_PASSWORD` | 無 | 打開[憑證](#憑證)分享檔的密碼，由 `python scripts/credential.py init` 產生 |
@@ -407,6 +408,19 @@ sequenceDiagram
 整個過程在背景進行，期間可以照常對話，一次只做一個工具。製作到一半服務突然中斷時，重新啟動後會通知你；規格已經核准的話，按一下就能重試。每一步的內容存在 `storage/self_made_tools/jobs/`，也能從 `GET /self-made-tools` 讀取。通知只會傳到 Telegram：從 API 要求或回答時，後續進度要自己到這個位址查看。做出來的工具不能連網、不能讀寫檔案，也不會記得上一次的呼叫。
 
 製作工具時，你的要求、決定、例子和測試結果會送到 Anthropic；其他對話、記憶與憑證不會。Claude 以不含任何工具的模式執行，只能回答，不能讀檔或執行指令，也拿不到助理的其他金鑰。
+
+### 存進 GitHub
+
+可以把啟用過的版本自動存進另一個私有 repo，方便查看每次改了什麼。每次啟用、換版本或停用都是一筆提交，失敗時工具照常可用，下次啟動或更換版本時補送。
+
+1. 在 GitHub 建立一個**私有** repo，並勾選加入 README，讓它有預設分支。
+2. 建立只能用在這個 repo 的 [fine-grained token](https://github.com/settings/personal-access-tokens/new)，權限只開 Contents 的 Read and write。
+3. 在 KeePassXC 的 `my-assistant` 群組新增一筆：標題 `my-assistant-tools`、網址 `https://api.github.com`、密碼填 Token。執行 `python scripts/credential.py list`，要看到這一筆標示「模型不能使用」。
+4. 在 `.env` 設定 `TOOLS_REPO=帳號/名稱`，再執行 `docker compose up -d`。
+
+- **存的內容**：程式、說明、參數、規則，以及確認過的例子和題目。你說的原話、問答與製作過程不會上傳。
+- **不會上傳的情況**：repo 是公開的，或某一版含有已存的憑證，這時只略過那一版。
+- **只寫不讀**：助理不執行 repo 裡的內容，在那裡修改不會影響助理。還原要用 `storage/` 的備份。
 
 ### 實測
 

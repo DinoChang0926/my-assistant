@@ -54,13 +54,15 @@ class Workshop:
     """Works on one tool at a time, in the background, because it takes longer than a turn of the conversation."""
 
     def __init__(self, agent: CodingAgent, sandbox: Sandbox, store: ToolStore, questions: Questions, other_tools: Toolbox,
-                 mask: Callable[[str], str] = str):
+                 mask: Callable[[str], str] = str, on_change: Callable[[Optional[StatusCallback]], None] = lambda notify: None):
         self._agent = agent
         self._sandbox = sandbox
         self._store = store
         self._questions = questions
         self._other_tools = other_tools
         self._mask = mask
+        # Called after another version is in use, or none
+        self._on_change = on_change
         self._task: Optional[asyncio.Task] = None
         self._current: Optional[str] = None
         # Held from the check that nothing is running until the work of an answer has begun
@@ -124,7 +126,9 @@ class Workshop:
         if choice == BY_TEXT:
             return "請直接輸入，你的下一則訊息會交給製作流程，不會當成一般對話。改變主意的話，原本的按鈕還能按。"
         if action["kind"] == "choose_version":
-            return await asyncio.to_thread(self._choose_version, action["name"], action["versions"][option])
+            reply = await asyncio.to_thread(self._choose_version, action["name"], action["versions"][option])
+            self._on_change(notify)
+            return reply
         if action["kind"] == "show_again":
             return await self._show_again(action["code"], notify)
         job = await self._job_of(action)
@@ -149,6 +153,7 @@ class Workshop:
             self._begin(job, self._build(job, notify), notify)
             return "開始寫程式並測試，完成後會通知你。這可能要幾分鐘。"
         await asyncio.to_thread(self._store.enable, job["tool"]["name"], job["version"])
+        self._on_change(notify)
         job["status"] = "enabled"
         await self._save(job)
         return f"已啟用 {job['tool']['name']} 第 {job['version']} 版，現在就可以用。"

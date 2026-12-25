@@ -12,9 +12,10 @@ from src.brain.agent_loop import AgentLoop
 from src.brain.orchestrator import TaskOrchestrator
 from src.brain.router import IntentClassifier
 from src.config import settings
-from src.core.interfaces import ChatModel, CodingAgent
+from src.core.interfaces import ChatModel, CodingAgent, StatusCallback
 from src.evolution.approvals import Questions
 from src.evolution.assignments import INSTRUCTIONS
+from src.evolution.publisher import ToolPublisher
 from src.evolution.sandbox import Sandbox
 from src.evolution.store import ToolStore
 from src.evolution.workshop import Workshop
@@ -75,13 +76,17 @@ async def lifespan(app: FastAPI):
     registry = ToolRegistry()
     await registry.refresh()
     sources = [registry, CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse")]
-    workshop = tool_store = None
+    workshop = tool_store = publisher = None
     if settings.self_made_tools_enabled:
         tool_store = ToolStore(storage_path / "self_made_tools")
         sandbox = Sandbox(settings.SANDBOX_SOCKET)
         questions = Questions(storage_path / "self_made_tools" / "questions.json")
+        if settings.TOOLS_REPO:
+            publisher = ToolPublisher(tool_store, storage_path / "self_made_tools" / "published.json", settings.TOOLS_REPO, credentials)
         workshop = Workshop(
-            _coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)), mask=credentials.mask)
+            _coding_agent(storage_path), sandbox, tool_store, questions, other_tools=Toolbox(list(sources)), mask=credentials.mask,
+            **({"on_change": publisher.start} if publisher else {}),
+        )
         # Last, so a self-made tool can never take the place of another one
         sources.append(SelfMadeToolSource(tool_store, sandbox, workshop, credentials.readable))
     toolbox = Toolbox(sources, credentials.mask)
@@ -109,6 +114,9 @@ async def lifespan(app: FastAPI):
         # If Telegram is down now, the user is told after the next start
         if workshop and (telegram_bot or not settings.TELEGRAM_BOT_TOKEN):
             await workshop.report_interrupted(telegram_bot.notifier if telegram_bot else lambda session_id: None)
+        if publisher:
+            # What could not be sent earlier
+            publisher.start(_tell_everybody(telegram_bot) if telegram_bot else None)
         logger.info("Startup complete")
         yield
     finally:
@@ -116,6 +124,7 @@ async def lifespan(app: FastAPI):
         for component_name, stop in (
             # First, so it can still tell the user that it was interrupted
             ("workshop", workshop and workshop.stop),
+            ("publisher", publisher and publisher.stop),
             ("scheduler", scheduler and scheduler.stop),
             ("telegram", telegram_bot and telegram_bot.stop),
             ("mcp", mcp_server.stop),
@@ -127,6 +136,15 @@ async def lifespan(app: FastAPI):
                 await stop()
             except Exception:
                 logger.exception("Error stopping %s", component_name)
+
+
+def _tell_everybody(telegram_bot: TelegramBot) -> StatusCallback:
+    """For what happens at the start, which belongs to no conversation."""
+    async def notify(message: str) -> None:
+        for user_id in settings.telegram_allowed_users:
+            await telegram_bot.notifier(f"telegram_{user_id}")(message)
+
+    return notify
 
 
 def _chat_model(storage_path: Path) -> ChatModel:

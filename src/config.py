@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     CODING_AGENT: str = ""
     CODING_AGENT_MODEL: str = "sonnet"
     CODING_AGENT_TIMEOUT_SECONDS: float = 300.0
+    # Private GitHub repository that keeps the approved versions, as "account/name". Empty: only in storage/
+    TOOLS_REPO: str = ""
     CLAUDE_CODE_OAUTH_TOKEN: Optional[str] = None
     ANTHROPIC_API_KEY: Optional[str] = None
 

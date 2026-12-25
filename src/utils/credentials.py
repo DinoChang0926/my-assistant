@@ -24,6 +24,8 @@ FILE_NAME = "assistant.kdbx"
 # An additional attribute of an entry in KeePassXC
 HEADER_ATTRIBUTE = "header"
 DEFAULT_HEADER = "Authorization"
+# Can write to the repository of the self-made tools, so no model may use it, not even to read
+TOOLS_REPO_CREDENTIAL = "my-assistant-tools"
 # Shorter values would also be masked inside ordinary words
 SHORTEST_VALUE = 8
 _MASK = "[已遮蔽]"
@@ -68,7 +70,12 @@ class CredentialStore:
         self._opened = _Opened()
 
     def readable(self) -> dict[str, Credential]:
-        return self._current().credentials
+        """What a model may choose from."""
+        return {name: found for name, found in self._current().credentials.items() if not _is_reserved(name)}
+
+    def for_program(self, name: str) -> Optional[Credential]:
+        """One that is kept from the models. Never give it to a tool."""
+        return next((found for title, found in self._current().credentials.items() if _letters_of(title) == _letters_of(name)), None)
 
     def problems(self) -> dict[str, str]:
         """Entries that cannot be used, with the reason."""
@@ -117,6 +124,15 @@ class CredentialStore:
                 opened = _Opened(version, pattern=opened.pattern, error=f"{FILE_NAME} 的內容讀不懂，請在 KeePassXC 重新存檔")
             self._opened = opened
         return opened
+
+
+def _is_reserved(name: str) -> bool:
+    return _letters_of(name) == _letters_of(TOOLS_REPO_CREDENTIAL)
+
+
+def _letters_of(name: str) -> str:
+    """So that "My_Assistant Tools" is not given to a model because of its spelling."""
+    return re.sub(r"[\W_]", "", name).lower()
 
 
 def _read(path: Path, password: Optional[str]) -> tuple[dict[str, Credential], dict[str, str], Optional[re.Pattern]]:
