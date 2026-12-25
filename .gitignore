@@ -12,6 +12,8 @@ build/
 
 # Storage and logs
 storage/
+# Password databases, wherever they are saved
+*.kdbx
 logs_full_*.txt
 *.log
 

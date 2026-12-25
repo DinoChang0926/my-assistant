@@ -66,7 +66,14 @@ storage/                 執行時的資料（不進版本控制）
 
 ## 快速開始
 
-需要 [Ollama](https://ollama.com/) 和約 8 GB 顯示記憶體。
+需要 [Ollama](https://ollama.com/)、[Docker](https://docs.docker.com/engine/install/)（或 Python 3.11 以上）和約 8 GB 顯示記憶體。
+```bash
+git clone https://github.com/DinoChang0926/my-assistant.git
+cd my-assistant
+mkdir storage        # 先建立，否則 Docker 會把它建成只有 root 能寫入
+```
+
+**Windows**：把專案下載到 Windows 的資料夾，Docker 和 Ollama 則裝在 WSL 裡。`docker` 與 `ollama` 指令在 WSL 執行，例如先 `cd /mnt/c/專案路徑`；`git` 和 `python` 指令在 PowerShell 執行，KeePassXC 才用得到顯示的路徑。使用[憑證](#憑證)時，Windows 也要安裝 Python 3.11 以上。
 
 ### 1. 準備模型
 
@@ -121,7 +128,7 @@ cp .env.example .env
 **Docker（Linux，或 WSL 內的 Docker）**
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 curl http://localhost:8081/health
 ```
 
@@ -130,7 +137,7 @@ curl http://localhost:8081/health
 **本機**
 
 ```bash
-python -m venv venv
+python -m venv venv             # Ubuntu 先執行 sudo apt install python3-venv，並改用 python3
 source venv/bin/activate        # Windows：.\venv\Scripts\activate
 pip install -r requirements.txt
 python -m src.main
@@ -147,6 +154,82 @@ curl -X POST http://localhost:8081/chat \
 上面是 Docker 的連接埠；在本機直接執行時，把 `8081` 換成 `8000`。
 
 使用相同的 `session_id` 就會接續同一個對話。沒有提供時會產生新的，並放在回應的 `metadata.session_id`。模型沒有成功回覆時，`metadata.failed` 為 `true`，`tool_calls` 仍會列出中斷前執行過的工具。
+
+## 更新與維護
+
+以下指令都在專案目錄執行。
+
+### 更新
+
+```bash
+docker tag my-assistant-agent-core:latest my-assistant-agent-core:previous   # 保留目前的版本；它運作正常時才執行
+git pull
+docker compose up -d --build
+curl http://localhost:8081/health
+```
+
+Windows 請在 PowerShell 執行 `git pull`，確認成功後再到 WSL 執行其他行。最後一行回應 `{"status":"ok"}` 就是啟動完成，剛啟動時要等幾秒。有問題時看 `docker compose logs --tail 50 agent-core`。
+
+映像名稱的開頭是專案的資料夾名稱，改過名稱時請跟著換。資料在 `storage/`，重新建置不會影響。
+
+### 退回上一版
+
+```bash
+docker tag my-assistant-agent-core:previous my-assistant-agent-core:latest
+docker compose up -d
+```
+
+只退回助理的程式，不會還原 `storage/`、`.env`、`docker-compose.yml` 和自製工具的隔離環境。在新版修好之前不要加 `--build`，否則會再次建置新版。
+
+### 更改之後要做什麼
+
+| 改了什麼 | 要做什麼 |
+|---|---|
+| KeePassXC 的 `my-assistant` 群組 | 存檔即可 |
+| `.env` | `docker compose up -d`。只用 `restart` 不會讀到新的設定 |
+| `.env` 的 `CHAT_AGENT` 或 `CODING_AGENT`，或是程式 | `docker compose up -d --build` |
+
+### 備份與搬到另一台電腦
+
+這些資料不在版本控制中，遺失就無法復原：
+
+| 內容 | 位置 |
+|---|---|
+| 對話、記憶、提醒、自製工具 | `storage/` |
+| 設定與 Token | `.env` |
+| 所有密碼 | KeePassXC 資料庫，在你自己選的位置。另外要記得主密碼 |
+
+備份前先執行 `docker compose stop`，避免複製到寫到一半的檔案，完成後執行 `docker compose start`。Windows 直接複製即可；Linux 上部分檔案屬於 root，請用 `sudo tar czf 備份檔.tar.gz .env storage`，還原時用 `sudo tar xzf`。`.env` 和 `storage/` 含有 Token 與私人對話，備份請放在只有你能存取的地方。
+
+搬到另一台電腦時：
+
+1. 在舊電腦執行 `docker compose down`。兩邊同時使用同一個 Telegram 機器人會互相干擾。
+2. 在新電腦依[快速開始](#快速開始)下載專案並準備模型，把備份的 `storage/` 和 `.env` 放回專案目錄，也把 KeePassXC 資料庫帶過去。
+3. 執行 `docker compose up -d --build`。
+4. 安裝 KeePassXC 並開啟資料庫。在「設定 → KeeShare」重新勾選允許匯出，確認 `my-assistant` 群組的匯出路徑符合新的位置，再存檔一次。沒做這步時，助理仍讀得到舊的匯出檔，但之後的更改不會生效。
+
+### Windows 登入後自動啟動
+
+用 `docker compose up -d` 啟動的容器會隨 Docker 自動啟動，但 WSL 不會自己啟動，閒置時也可能關閉。重新開機後要登入 Windows，助理才會啟動。
+
+1. 在 WSL 執行 `sudo systemctl enable docker ollama`。
+2. 在 `%USERPROFILE%\.wslconfig` 加入以下內容，再執行 `wsl --shutdown`。它會停止 WSL 裡的所有程式：
+
+   ```ini
+   [general]
+   instanceIdleTimeout=-1
+
+   [wsl2]
+   vmIdleTimeout=-1
+   ```
+
+3. 在 PowerShell 建立登入時啟動 WSL 的排程。`Ubuntu-24.04` 換成 `wsl -l` 列出的名稱：
+
+   ```powershell
+   $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument "--headless wsl.exe -d Ubuntu-24.04 -e true"
+   $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+   Register-ScheduledTask -TaskName "Start WSL at logon" -Action $action -Trigger $trigger
+   ```
 
 ## REST API
 
@@ -235,8 +318,8 @@ curl -X POST http://localhost:8081/chat \
 
 第一次設定：
 
-1. 安裝 KeePassXC，建立資料庫並設定只有你知道的主密碼。
-2. 在專案目錄執行 `python scripts/credential.py init`。它把一組新密碼寫入 `.env`，並顯示分享檔的路徑。需要先安裝 `requirements.txt`。
+1. 安裝 KeePassXC，建立資料庫並設定只有你知道的主密碼。資料庫不要存在專案目錄。
+2. 依[啟動](#3-啟動)的「本機」一節建立 `venv`、啟用並安裝 `requirements.txt`，再執行 `python scripts/credential.py init`。它把一組新密碼寫入 `.env`，並顯示分享檔的路徑。
 3. 在 KeePassXC 的「設定 → KeeShare」勾選允許匯出。
 4. 新增 `my-assistant` 群組，編輯它的 KeeShare 設定：類型選匯出，路徑和密碼填第 2 步的內容。
 5. 執行 `docker compose up -d --build`，讓助理拿到密碼。
@@ -265,7 +348,7 @@ curl -X POST http://localhost:8081/chat \
 
 缺少的功能如果只需要計算或處理文字，可以要助理做成工具。平常的對話由 `LLM_MODEL` 或 `CHAT_AGENT` 處理；寫程式交給較強的 Claude，透過它的命令列程式（Claude Code）呼叫。
 
-預設關閉。在 `.env` 設定後，用 `docker compose up --build` 重新建置：
+預設關閉。在 `.env` 設定後，用 `docker compose up -d --build` 重新建置：
 
 ```bash
 COMPOSE_PROFILES=self-made-tools
@@ -426,5 +509,5 @@ docker compose -f tests/sandbox/docker-compose.yml down -v
 - **助理重複之前的做法或回覆**：小模型容易照著舊對話做。在 Telegram 輸入 `/new` 重新開始。舊對話不會刪除，仍可在對話檢視頁查看。
 - **查詢一則訊息用了哪些工具**：在 `storage/debug.log` 搜尋 `[Tool]`，或看 `/chat` 回應的 `tool_calls`。
 - **Telegram 回覆「只提供給指定的使用者」**：把回覆中的編號填進 `TELEGRAM_ALLOWED_USER_IDS` 後重新啟動。
-- **憑證不能用**：執行 `python scripts/credential.py list`，它會列出助理能用的憑證，以及不能用的原因。列得出來但助理沒有 `read_service` 工具時，執行 `docker compose up -d --build` 讓它拿到密碼。舊版用指令存在 `storage/credentials.json` 的憑證不會搬移，請在 KeePassXC 重新輸入。
+- **憑證不能用**：執行 `python scripts/credential.py list`，它會列出助理能用的憑證，以及不能用的原因。列得出來但助理沒有 `read_service` 工具時，執行 `docker compose up -d --build` 讓它拿到密碼。舊版用指令存在 `storage/credentials.json` 的憑證不會搬移，請在 KeePassXC 重新輸入，再刪除這個檔案和 `.env` 裡的 `CREDENTIAL_PRIVATE_KEY`。
 - **檢查工具能否載入**：執行 `python scripts/diagnose_tools.py`。
