@@ -2,11 +2,12 @@
 import io
 import json
 import logging
-import sys
+import os
 from pathlib import Path
 
 import httpx
 import pytest
+from pykeepass import create_database
 
 from scripts import credential as command
 from src.brain.agent_loop import AgentLoop
@@ -20,7 +21,8 @@ from src.memory.long_term import LongTermMemory
 from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.toolbox import Toolbox
-from src.utils.credentials import CredentialError, CredentialStore, new_private_key
+from src.utils import credentials
+from src.utils.credentials import FILE_NAME, CredentialError, CredentialStore
 from src.utils.recent_logs import MaskedFormatter, RecentLogs
 from tests.fakes import FakeToolSource, ScriptedChatModel, calls, says
 
@@ -28,16 +30,32 @@ from tests.fakes import FakeToolSource, ScriptedChatModel, calls, says
 VALUE = 'ghp_"Secret\\Value/123' + "x" * 80
 
 
-@pytest.fixture
-def key():
-    return new_private_key()
+PASSWORD = "password-of-the-file"
+
+
+def export(directory: Path, *entries, password=PASSWORD):
+    """What KeePassXC does when the user saves. Every entry is (name, address, value) and maybe a header."""
+    database = create_database(directory / FILE_NAME, password=password)
+    group = database.add_group(database.root_group, "my-assistant")
+    for name, address, value, *header in entries:
+        entry = database.add_entry(group, name, "me", value, url=address, force_creation=True)
+        if header:
+            entry.set_custom_property("header", header[0])
+    database.save()
+
+
+@pytest.fixture(scope="session")
+def exported(tmp_path_factory):
+    """Encrypting is slow on purpose, so most tests copy the same file."""
+    directory = tmp_path_factory.mktemp("exported")
+    export(directory, ("github", "https://api.github.com", VALUE))
+    return (directory / FILE_NAME).read_bytes()
 
 
 @pytest.fixture
-def store(tmp_path, key):
-    store = CredentialStore(tmp_path, key)
-    store.put("github", "api.github.com", VALUE)
-    return store
+def store(tmp_path, exported):
+    (tmp_path / FILE_NAME).write_bytes(exported)
+    return CredentialStore(tmp_path, PASSWORD)
 
 
 def service(store, answer=None):
@@ -52,56 +70,58 @@ def service(store, answer=None):
 
 
 def everything_written_to(directory: Path) -> str:
-    return "".join(path.read_text("utf-8") for path in directory.rglob("*") if path.is_file())
+    return "".join(path.read_text("utf-8") for path in directory.rglob("*") if path.is_file() and path.name != FILE_NAME)
 
 
 class TestStore:
-    def test_the_file_maps_names_to_encrypted_text(self, store, tmp_path, key):
-        text = (tmp_path / "credentials.json").read_text("utf-8")
-        assert list(json.loads(text)) == ["github"]
-        assert "Secret" not in text and "api.github.com" not in text
-        found = CredentialStore(tmp_path, key).readable()["github"]
+    def test_an_exported_entry_is_read(self, store):
+        found = store.readable()["github"]
         assert (found.site, found.header_value) == ("api.github.com", f"Bearer {VALUE}")
-        assert VALUE not in repr(found)
+        assert VALUE not in repr(found) and store.problems() == {}
 
-    def test_a_credential_can_be_replaced_and_removed(self, store):
-        store.put("github", "https://api.github.com/", "another-value", header="X-Api-Key")
-        assert store.readable()["github"].header_value == "another-value"
-        store.remove("github")
+    def test_every_change_in_keepassxc_is_noticed(self, store, tmp_path):
+        assert list(store.readable()) == ["github"]
+        export(tmp_path, ("my key", "b.example", "another-value", "X-Api-Key"))
+        assert {name: found.header_value for name, found in store.readable().items()} == {"my key": "another-value"}
+        export(tmp_path)
         assert store.readable() == {}
-        with pytest.raises(CredentialError):
-            store.remove("github")
-        assert [entry["action"] for entry in store.log()] == ["新增", "更換", "刪除"]
 
-    @pytest.mark.parametrize("name, site, value, header", [
-        ("a b", "a.example", VALUE, "Authorization"),
-        ("a", "http://a.example", VALUE, "Authorization"),
-        ("a", "https://user@a.example", VALUE, "Authorization"),
-        ("a", "a.example/path", VALUE, "Authorization"),
-        ("a", "", VALUE, "Authorization"),
-        ("a", "a.example", "short", "Authorization"),
-        ("a", "a.example", "with a space", "Authorization"),
-        ("a", "a.example", "value\r\nX-Other: 1", "Authorization"),
-        ("a", "a.example", VALUE, "X:Y"),
-    ])
-    def test_unusable_input_is_refused_without_quoting_the_value(self, tmp_path, key, name, site, value, header):
-        with pytest.raises(CredentialError) as error:
-            CredentialStore(tmp_path, key).put(name, site, value, header)
-        assert value not in str(error.value)
-        assert not (tmp_path / "credentials.json").exists()
+    def test_the_file_is_opened_once_per_version(self, store, monkeypatch):
+        opened = []
+        read = credentials._read
+        monkeypatch.setattr(credentials, "_read", lambda *arguments: opened.append(1) or read(*arguments))
+        for _ in range(3):
+            store.readable()
+            store.mask("text")
+        assert len(opened) == 1
 
-    @pytest.mark.parametrize("other", [None, "", "not a key"])
-    def test_without_a_usable_key_nothing_is_stored_or_read(self, store, tmp_path, other):
-        before = (tmp_path / "credentials.json").read_bytes()
+    def test_unusable_entries_are_explained_and_do_not_hide_the_others(self, tmp_path):
+        export(
+            tmp_path, ("a/b", "a.example", VALUE), ("plain", "http://a.example", VALUE), ("user", "https://user@a.example", VALUE),
+            ("path", "a.example/path", VALUE), ("odd name", "https://xn--a.example", "value-of-odd-name"), ("nowhere", "", VALUE), ("short", "a.example", "short"), ("space", "a.example", "with a space"),
+            ("lines", "a.example", "value\nX-Other: 1"), ("odd header", "a.example", VALUE, "X:Y"),
+            ("good", "a.example", VALUE), ("good", "evil.example", "another-value"),
+        )
+        store = CredentialStore(tmp_path, PASSWORD)
+        assert {name: found.site for name, found in store.readable().items()} == {"good": "a.example"}
+        assert set(store.problems()) == {"a/b", "plain", "user", "path", "odd name", "nowhere", "short", "space", "lines", "odd header", "good"}
+        for value in (VALUE, "with a space", "value\nX-Other: 1", "another-value", "value-of-odd-name"):
+            assert value not in str(store.problems())
+            assert store.mask(value) == "[已遮蔽]", "it is protected, although it cannot be used"
+
+    @pytest.mark.parametrize("other", [None, "", "not the password"])
+    def test_without_the_password_nothing_is_read(self, store, tmp_path, other):
         with pytest.raises(CredentialError):
             CredentialStore(tmp_path, other).readable()
-        with pytest.raises(CredentialError):
-            CredentialStore(tmp_path, other).put("new", "a.example", VALUE)
-        assert (tmp_path / "credentials.json").read_bytes() == before
 
-    def test_one_unreadable_credential_does_not_hide_the_others(self, store, tmp_path):
-        CredentialStore(tmp_path, new_private_key()).put("old", "a.example", VALUE)
-        assert store.names() == ["github", "old"]
+    @pytest.mark.parametrize("damage", [lambda content: b"", lambda content: b"{}", lambda content: content[:900], lambda content: content[:-200] + b"x" * 200])
+    def test_a_damaged_file_is_an_error_until_it_is_replaced(self, store, tmp_path, exported, damage):
+        (tmp_path / FILE_NAME).write_bytes(damage(exported))
+        for _ in range(2):
+            with pytest.raises(CredentialError, match="讀不懂"):
+                store.readable()
+        (tmp_path / FILE_NAME).write_bytes(exported + b"")
+        os.utime(tmp_path / FILE_NAME, ns=(1, 1))
         assert list(store.readable()) == ["github"]
 
 
@@ -110,15 +130,30 @@ class TestMask:
         for text in (VALUE, VALUE.upper(), json.dumps(VALUE), repr(VALUE), str(httpx.QueryParams({"a": VALUE}))):
             assert "ecret" not in store.mask(f"x {text} y").replace("ECRET", "ecret")
 
-    def test_changes_made_by_another_process_are_noticed(self, store, tmp_path, key):
+    def test_new_values_are_masked_at_once(self, store, tmp_path):
         assert store.mask("another-value") == "another-value"
-        CredentialStore(tmp_path, key).put("second", "b.example", "another-value")
+        export(tmp_path, ("second", "b.example", "another-value"))
         assert store.mask("another-value") == "[已遮蔽]"
 
-    def test_a_damaged_file_does_not_end_the_masking(self, store, tmp_path):
+    @pytest.mark.parametrize("damage", [lambda path: path.write_text("{", "utf-8"), lambda path: path.unlink()])
+    def test_a_lost_file_does_not_end_the_masking(self, store, tmp_path, damage):
         store.mask("")
-        (tmp_path / "credentials.json").write_text("{", "utf-8")
+        damage(tmp_path / FILE_NAME)
         assert store.mask(VALUE) == "[已遮蔽]"
+
+    def test_an_unexpected_error_is_not_raised(self, store, monkeypatch):
+        store.mask("")
+        monkeypatch.setattr(credentials, "_read", lambda *arguments: 1 / 0)
+        os.utime(store._path, ns=(1, 1))
+        assert store.mask(VALUE) == "[已遮蔽]"
+        with pytest.raises(CredentialError):
+            store.readable()
+
+    def test_reading_the_file_writes_nothing_to_the_log(self, store, tmp_path, caplog):
+        """The log is masked while it is written, so this would never end."""
+        with caplog.at_level("DEBUG"):
+            store.mask("")
+        assert caplog.records == []
 
     def test_without_credentials_text_is_unchanged(self, tmp_path):
         assert CredentialStore(tmp_path, None).mask("text") == "text"
@@ -195,8 +230,8 @@ class TestReadService:
         result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
         assert written not in result.replace("\\\\", "\\") and VALUE not in result
 
-    async def test_numbers_and_half_characters_are_handled(self, store):
-        store.put("github", "api.github.com", "98765432109876")
+    async def test_numbers_and_half_characters_are_handled(self, store, tmp_path):
+        export(tmp_path, ("github", "api.github.com", "98765432109876"))
         source, _ = service(store, lambda request: httpx.Response(200, text='{"k":98765432109876,"n":5,"half":"\\ud83d"}'))
         result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
         assert "9876" not in result and '"n": 5' in result
@@ -207,9 +242,9 @@ class TestReadService:
         lambda value: value.replace("/", "\\/"),
         lambda value: "".join(f"\\u{ord(character):04x}" for character in value),
     ])
-    async def test_a_value_sent_back_in_another_json_spelling_is_masked(self, store, write, filler):
+    async def test_a_value_sent_back_in_another_json_spelling_is_masked(self, store, tmp_path, write, filler):
         secret = "FAKE/abc/DEF123456789"
-        store.put("github", "api.github.com", secret)
+        export(tmp_path, ("github", "api.github.com", secret))
         body = "[" + ",".join([f'{{"name":"{write(secret)}"}}'] + ['{"name":"other entry"}'] * filler) + "]"
         source, _ = service(store, lambda request: httpx.Response(200, text=body))
         result = await source.call("read_service", {"credential": "github", "path": "/"}, None)
@@ -265,8 +300,8 @@ async def test_a_value_never_reaches_the_model_the_disk_or_the_log(store, tmp_pa
     assert "Secret" not in caplog.text + response.content
 
 
-async def test_the_tool_server_gets_no_key(tmp_path, monkeypatch):
-    for name in ("CREDENTIAL_PRIVATE_KEY", "TELEGRAM_BOT_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+async def test_the_tool_server_gets_no_password(tmp_path, monkeypatch):
+    for name in ("CREDENTIAL_PASSWORD", "TELEGRAM_BOT_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
         monkeypatch.setenv(name, "must-not-be-passed-on")
     started = []
 
@@ -294,31 +329,28 @@ async def _no_wait(seconds):
 class TestCommand:
     @pytest.fixture
     def run(self, tmp_path, monkeypatch, capsys):
-        for name in ("CREDENTIAL_PRIVATE_KEY", "SESSION_STORAGE_PATH"):
+        for name in ("CREDENTIAL_PASSWORD", "SESSION_STORAGE_PATH"):
             monkeypatch.delenv(name, raising=False)
         (tmp_path / ".env").write_text("LOG_LEVEL=INFO", "utf-8")
 
-        def run(*arguments, typed=""):
-            monkeypatch.setattr(sys, "stdin", io.StringIO(typed + "\n"))
+        def run(*arguments):
             code = command.main(list(arguments), tmp_path)
             output = capsys.readouterr()
             return code, output.out + output.err
 
         return run
 
-    def test_from_creating_the_key_to_removing_a_credential(self, run, tmp_path):
-        assert run("set", "github", "api.github.com", "--stdin", typed=VALUE)[0] == 1
+    def test_from_creating_the_password_to_listing_what_can_be_used(self, run, tmp_path):
         code, output = run("init")
         env = (tmp_path / ".env").read_text("utf-8")
-        key = env.split("CREDENTIAL_PRIVATE_KEY=")[1].strip()
-        assert code == 0 and env.startswith("LOG_LEVEL=INFO\n") and key not in output
+        password = env.split("CREDENTIAL_PASSWORD=")[1].strip()
+        assert code == 0 and env.startswith("LOG_LEVEL=INFO\n") and password not in output
+        assert str(tmp_path / "storage" / FILE_NAME) in output
         assert run("init")[0] == 1 and (tmp_path / ".env").read_text("utf-8") == env
 
-        code, output = run("set", "github", "api.github.com", typed=VALUE)
-        assert code == 1 and "PowerShell" in output, "a terminal that cannot hide the value is refused"
-        code, output = run("set", "github", "api.github.com", "--stdin", typed=VALUE)
-        assert code == 0 and VALUE not in output
-        assert CredentialStore(tmp_path / "storage", key).readable()["github"].value == VALUE
-        assert "github api.github.com" in run("list")[1]
-        assert run("remove", "github")[0] == 0
-        assert "刪除 github" in run("log")[1]
+        assert run("list")[0] == 1, "nothing is exported yet"
+        export(tmp_path / "storage", ("github", "api.github.com", VALUE), ("other", "", VALUE), password=password)
+        code, output = run("list")
+        assert code == 0 and "github api.github.com" in output and "other 不能使用" in output and VALUE not in output
+        CredentialStore(tmp_path / "storage", password).record("使用", "github", "api.github.com/user")
+        assert "使用 github api.github.com/user" in run("log")[1]

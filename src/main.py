@@ -40,10 +40,10 @@ from src.utils.recent_logs import MaskedFormatter, RecentLogs
 MCP_BASE_URL = "http://127.0.0.1:8001"
 
 os.makedirs(settings.SESSION_STORAGE_PATH, exist_ok=True)
-credentials = CredentialStore(Path(settings.SESSION_STORAGE_PATH), settings.CREDENTIAL_PRIVATE_KEY)
+credentials = CredentialStore(Path(settings.SESSION_STORAGE_PATH), settings.CREDENTIAL_PASSWORD)
 recent_logs = RecentLogs(mask=credentials.mask, secrets=(
     settings.TELEGRAM_BOT_TOKEN, settings.LLM_API_KEY, settings.CLAUDE_CODE_OAUTH_TOKEN, settings.ANTHROPIC_API_KEY,
-    settings.CREDENTIAL_PRIVATE_KEY,
+    settings.CREDENTIAL_PASSWORD,
 ))
 log_handlers = [
     logging.FileHandler(os.path.join(settings.SESSION_STORAGE_PATH, "debug.log"), encoding="utf-8", mode="a"),
