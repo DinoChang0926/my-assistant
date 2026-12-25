@@ -48,6 +48,18 @@ class TestConversationStore:
         await store.append("b", turn("4"))
         assert len({stored["conversation"] for stored in await store.all_turns(5)}) == 2
 
+    async def test_a_new_conversation_hides_the_old_turns_from_the_model_only(self, tmp_path):
+        store = ConversationStore(tmp_path)
+        await store.start_over("s")
+        for session in ("s", "other"):
+            await store.append(session, turn("old"))
+        await store.start_over("s")
+        assert await ConversationStore(tmp_path).recent_turns("s", 5) == []
+        await store.append("s", turn("new"))
+        assert await store.recent_turns("s", 5) == [turn("new")]
+        assert await store.recent_turns("other", 5) == [turn("old")]
+        assert sorted(stored["messages"][0]["content"] for stored in await store.all_turns(5)) == ["new", "old", "old"]
+
     async def test_turns_stored_by_an_older_version_can_be_examined(self, tmp_path):
         call = secret_call("send", {"a": 1})
         result = {"role": "tool", "tool_call_id": "c1", "content": '{"status": "error", "message": "壞了"}'}
