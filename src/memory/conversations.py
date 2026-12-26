@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 from collections import deque
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 from src.memory.turns import without_failed_calls
 from src.utils.text import links_in_json, shorten
@@ -15,7 +16,14 @@ logger = logging.getLogger(__name__)
 
 _STORED_RESULT_CHARACTERS = 500
 _NEW_CONVERSATION = "new_conversation"
+SEARCH_CONVERSATIONS = "search_conversations"
 
+
+@dataclass(frozen=True)
+class FoundTurn:
+    time: str
+    user: str
+    assistant: str
 
 
 def _shortened_result(content: str) -> str:
@@ -45,6 +53,16 @@ class ConversationStore:
     async def all_turns(self, limit: int) -> list[dict]:
         """The latest turns of every session as stored, newest first, each with its ``conversation``."""
         return await asyncio.to_thread(self._read_all, limit)
+
+    async def search(
+        self, words: Sequence[str], first: Optional[date], last: Optional[date], limit: int, mask: Callable[[str], str] = str,
+    ) -> tuple[int, list[FoundTurn]]:
+        """
+        How many complete turns of any session fit, and the best of them: those with the most of the ``words``, then the
+        newest. The newest of all is always among them, because it may correct the others. The words must be in lower
+        case. Without words every turn of the period fits, newest first.
+        """
+        return await asyncio.to_thread(self._search, words, first, last, limit, mask)
 
     async def append(self, session_id: str, messages: list[dict], source: str = "", steps: Sequence[dict] = ()) -> None:
         await self._append(session_id, {"messages": messages}, source, steps)
@@ -95,6 +113,36 @@ class ConversationStore:
         # Reversed first, so that turns of the same second also end up newest first
         return sorted(reversed(turns), key=lambda turn: turn.get("time", ""), reverse=True)[:limit]
 
+    def _search(self, words, first, last, limit, mask) -> tuple[int, list[FoundTurn]]:
+        # Reading everything takes 0.2 seconds for 18,000 turns (measured), so there is no index to keep up to date
+        ranked = []
+        for path in self._directory.glob("*.jsonl"):
+            for turn in self._read_lines(path):
+                day = turn.get("time", "")[:10]
+                if "messages" not in turn or (first and day < first.isoformat()) or (last and day > last.isoformat()):
+                    continue
+                found = FoundTurn(turn.get("time", ""), _said_by("user", turn), _said_by("assistant", turn))
+                if words and not _count(words, found):
+                    continue
+                # Masked before it is counted again, so that a search cannot tell whether a guessed credential is right
+                found = FoundTurn(found.time, mask(found.user), mask(found.assistant))
+                count = _count(words, found)
+                if words and not count:
+                    continue
+                # A turn that was itself a look-up repeats the question, and would hide what was asked for
+                is_look_up = bool(words) and any(
+                    call["function"]["name"] == SEARCH_CONVERSATIONS
+                    for message in turn["messages"] for call in message.get("tool_calls") or []
+                )
+                ranked.append(((not is_look_up, count, found.time), found))
+        ranked.sort(key=lambda entry: entry[0], reverse=True)
+        best = [found for _, found in ranked[:limit]]
+        if ranked:
+            newest = max((found for _, found in ranked), key=lambda found: found.time)
+            if newest not in best:
+                best[-1] = newest
+        return len(ranked), best
+
     @staticmethod
     def _read_lines(path: Path) -> Iterator[dict]:
         with path.open(encoding="utf-8") as file:
@@ -119,3 +167,12 @@ class ConversationStore:
                 needs_newline = file.read(1) != b"\n"
         with path.open("a", encoding="utf-8", newline="\n") as file:
             file.write(("\n" if needs_newline else "") + line + "\n")
+
+
+def _said_by(role: str, turn: dict) -> str:
+    return "\n".join(message["content"] for message in turn["messages"] if message["role"] == role and message.get("content"))
+
+
+def _count(words: Sequence[str], turn: FoundTurn) -> int:
+    text = f"{turn.user}\n{turn.assistant}".casefold()
+    return sum(word in text for word in words)

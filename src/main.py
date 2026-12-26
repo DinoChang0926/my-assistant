@@ -29,6 +29,7 @@ from src.perception import rest_api
 from src.perception.gateway import UnifiedGateway
 from src.perception.scheduler import SchedulerService
 from src.perception.telegram_bot import TelegramBot
+from src.tools.conversation_source import ConversationToolSource
 from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
@@ -75,7 +76,10 @@ async def lifespan(app: FastAPI):
 
     registry = ToolRegistry()
     await registry.refresh()
-    sources = [registry, CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse")]
+    conversations = ConversationStore(storage_path / "conversations")
+    sources = [
+        registry, ConversationToolSource(conversations, credentials.mask), CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse"),
+    ]
     workshop = tool_store = publisher = None
     if settings.self_made_tools_enabled:
         tool_store = ToolStore(storage_path / "self_made_tools")
@@ -91,7 +95,6 @@ async def lifespan(app: FastAPI):
         sources.append(SelfMadeToolSource(tool_store, sandbox, workshop, credentials.readable))
     toolbox = Toolbox(sources, credentials.mask)
 
-    conversations = ConversationStore(storage_path / "conversations")
     orchestrator = TaskOrchestrator(
         loop=AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
         toolbox=toolbox,
