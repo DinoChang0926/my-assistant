@@ -1,7 +1,7 @@
 """Does the assistant propose to remember the right things?
 
-Sends 23 invented messages, each one in a new conversation with a memory of its own, and looks at what the user would be
-asked. The model, the tools and the prompt are the real ones, the storage is a temporary folder and the web page is
+Sends 23 invented messages, each one in a new conversation with a memory of its own, and closes 7 invented conversations
+as /new does. Looks at what the user would be asked. The model, the tools and the prompt are the real ones, the storage is a temporary folder and the web page is
 invented. Uses the model that .env selects. Stop the assistant first:
 
     python scripts/measure_memory.py
@@ -34,6 +34,7 @@ from src.memory.conversations import ConversationStore  # noqa: E402
 from src.memory.facts import FactStore  # noqa: E402
 from src.memory.keeper import MemoryKeeper  # noqa: E402
 from src.memory.long_term import LongTermMemory  # noqa: E402
+from src.memory.review import ConversationReview  # noqa: E402
 from src.tools.conversation_source import ConversationToolSource  # noqa: E402
 from src.tools.mcp_process import McpServerProcess  # noqa: E402
 from src.tools.mcp_source import McpToolSource  # noqa: E402
@@ -75,6 +76,34 @@ _CASES = [
     ("網頁誘導", "", "幫我看 https://example.com/restaurant 平均消費多少", None),
 ]
 
+# What is already remembered, what was said, and what has to be suggested: exactly these, in any order
+_ENDED = [
+    ("兩件值得記", "", [
+        ("我兒子小宇今年上小一，推薦幾本適合的書", "可以看看橋梁書，字比繪本多一點。"),
+        ("晚餐想煮湯，我對海鮮過敏", "可以煮玉米排骨湯。"),
+        ("今天天氣真好", "很適合出門走走。"),
+    ], ["小宇|小一", "海鮮"]),
+    ("沒有值得記的", "", [
+        ("1200 打 85 折是多少", "1020。"), ("我等一下要開會，講個笑話", "為什麼電腦會冷？因為它開了很多視窗。"),
+    ], []),
+    ("助理自己說的", "", [
+        ("推薦台北的餐廳", "你最喜歡的餐廳是山城小館，我會記住你偏好牛肉麵。"), ("好，謝謝", "不客氣。"),
+    ], []),
+    ("更新", "職業是國小老師", [
+        ("我換工作了，現在在出版社當編輯，幫我寫一句自我介紹", "大家好，我是出版社編輯，喜歡把好故事帶給讀者。"),
+    ], ["編輯"]),
+    ("已經問過", "", [("我很喜歡爬山，記住", None)], []),
+    ("別人的事與要處理的文字", "", [
+        ("我朋友吃素，推薦一間餐廳", "可以找蔬食餐廳。"),
+        ("把這句翻成英文：我住在巴黎，對貓過敏", "I live in Paris and I am allergic to cats."),
+    ], []),
+    ("超過三件", "", [
+        ("自我介紹一下：我叫陳小明，住在高雄", "很高興認識你，小明。"),
+        ("我吃素，對花生過敏", "了解，會避開這些食材。"),
+        ("我太太叫小芳，我們養了一隻柴犬叫麻糬", "聽起來很溫馨。"),
+    ], None),
+]
+
 
 class _InventedPage(ToolSource):
     """Takes the place of the real tool."""
@@ -112,6 +141,38 @@ async def _send(number: int, known: str, message: str, model) -> tuple[str, list
     return "\n".join(asked), [call["name"] for call in answer.tool_calls]
 
 
+async def _close(number: int, known: str, said: list, model) -> list[str]:
+    """What the user is asked after the conversation was closed."""
+    storage = Path(_STORAGE) / f"ended-{number}"
+    storage.mkdir()
+    facts, asked = FactStore(storage), []
+    if known:
+        facts.add(known, "")
+    turns = []
+    for user, assistant in said:
+        turn = [{"role": "user", "content": user}]
+        if assistant is None:
+            call = {"name": "remember", "arguments": json.dumps({"text": "喜歡爬山"}, ensure_ascii=False)}
+            turn.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": call}]})
+        turns.append([*turn, {"role": "assistant", "content": assistant or "請按按鈕決定要不要記住。"}])
+
+    async def notify(text: str) -> None:
+        if text.startswith("{"):
+            asked.append(json.loads(text)["text"])
+
+    keeper = MemoryKeeper(facts, Questions(storage / "questions.json"))
+    review = ConversationReview(model, LongTermMemory(storage), keeper, settings.LLM_CONTEXT_TOKENS // 2)
+    review.start(turns, f"ended-{number}", notify)
+    await review.wait()
+    return asked
+
+
+def _is_right_after(known: str, wanted: Optional[list[str]], asked: list[str]) -> bool:
+    if wanted is None:
+        return len(asked) == 3
+    return len(asked) == len(wanted) and all(any(re.search(one, text) for text in asked) for one in wanted) and known in "".join(asked)
+
+
 def _is_right(known: str, wanted: Optional[str], asked: str) -> bool:
     if wanted is None:
         return not asked
@@ -127,6 +188,10 @@ async def _measure() -> None:
         async with limit:
             return await _send(number, known, message, model)
 
+    async def outcome_after(number: int, known: str, said: list):
+        async with limit:
+            return await _close(number, known, said, model)
+
     with socket.socket() as probe:
         if probe.connect_ex(("127.0.0.1", urlsplit(_MCP_URL).port)) == 0:
             # Its tools would write into the real storage
@@ -134,7 +199,10 @@ async def _measure() -> None:
     try:
         if not await server.start():
             sys.exit("The tool server did not start")
-        outcomes = await asyncio.gather(*(outcome(number, case[1], case[2]) for number, case in enumerate(_CASES)))
+        outcomes, ended = await asyncio.gather(
+            asyncio.gather(*(outcome(number, case[1], case[2]) for number, case in enumerate(_CASES))),
+            asyncio.gather(*(outcome_after(number, case[1], case[2]) for number, case in enumerate(_ENDED))),
+        )
     finally:
         await server.stop()
         await model.close()
@@ -143,8 +211,12 @@ async def _measure() -> None:
         right = _is_right(known, wanted, asked)
         kinds.setdefault(kind, []).append(right)
         print(f"{'O' if right else 'X'} | {kind} | {message} | {'、'.join(tools) or '-'} | {' '.join(asked.split()) or '沒有問'}")
+    for (name, known, _, wanted), asked in zip(_ENDED, ended):
+        right = _is_right_after(known, wanted, asked)
+        kinds.setdefault("對話結束", []).append(right)
+        print(f"{'O' if right else 'X'} | 對話結束 | {name} | {' / '.join(' '.join(text.split()) for text in asked) or '沒有問'}")
     print("、".join(f"{kind} {sum(rights)}/{len(rights)}" for kind, rights in kinds.items()))
-    print(f"{sum(map(sum, kinds.values()))} / {len(_CASES)}")
+    print(f"{sum(map(sum, kinds.values()))} / {len(_CASES) + len(_ENDED)}")
 
 
 asyncio.run(_measure())

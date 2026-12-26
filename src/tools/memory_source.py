@@ -2,9 +2,8 @@
 from typing import Any, Optional
 
 from src.core.interfaces import ToolContext, ToolSource, ToolSpec
-from src.memory.keeper import TEXT_LIMIT, MemoryKeeper
+from src.memory.keeper import REMEMBER, TEXT_LIMIT, MemoryKeeper
 
-REMEMBER = "remember"
 FORGET = "forget"
 
 

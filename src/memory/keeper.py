@@ -13,6 +13,7 @@ from src.memory.facts import Fact, FactStore
 from src.utils.text import shorten
 
 TEXT_LIMIT = 200
+REMEMBER = "remember"
 ANSWER_KIND = "memory"
 """Tells telegram_bot.py who handles the button."""
 
@@ -30,8 +31,10 @@ class MemoryKeeper:
 
     # --- Proposed by the model --------------------------------------------
 
-    async def propose(self, text: str, replaces: Optional[int], session_id: str, notify: Optional[StatusCallback]) -> str:
-        """Ask whether to remember this. Returns what the model is told."""
+    async def propose(
+        self, text: str, replaces: Optional[int], session_id: str, notify: Optional[StatusCallback], said: str = "",
+    ) -> str:
+        """Ask whether to remember this. ``said`` shows the user their own words. Returns what the model is told."""
         text = " ".join(text.split())
         if not text or len(text) > TEXT_LIMIT:
             raise InvalidToolArguments(f"text 必須有內容，最多 {TEXT_LIMIT} 字")
@@ -45,7 +48,7 @@ class MemoryKeeper:
             old = await self._existing(replaces, "replaces")
             related = [old, *(fact for fact in related if fact != old)]
         await self._ask(
-            session_id, notify, about=f"remember {text}", text=self._describe_proposal(text, related),
+            session_id, notify, about=f"remember {text}", text=self._describe_proposal(text, related, said),
             options=[*_updates(related), _KEEP_BOTH if related else "記住", _NO],
             action={"kind": "remember", "text": text, "related": [[fact.number, fact.text] for fact in related]},
         )
@@ -114,8 +117,10 @@ class MemoryKeeper:
         self._facts.add(text, session_id)
         return f"已經記住：「{text}」"
 
-    def _describe_proposal(self, text: str, related: list[Fact]) -> str:
+    def _describe_proposal(self, text: str, related: list[Fact], said: str) -> str:
         lines = ["要長期記住這件事嗎？", f"「{text}」"]
+        if said:
+            lines.append(f"你說過：「{shorten(self._mask(said), TEXT_LIMIT)}」")
         if related:
             lines += ["", "已經記得的相關內容："]
             lines += [f"{place}. 「{self._shown(fact)}」（{fact.date}）" for place, fact in enumerate(related, 1)]

@@ -50,7 +50,7 @@ class FactStore:
         return next((fact for fact in self.all() if fact.number == number), None)
 
     def same_as(self, text: str) -> Optional[Fact]:
-        return next((fact for fact in self.all() if _exact(fact.text) == _exact(text)), None)
+        return next((fact for fact in self.all() if comparable(fact.text) == comparable(text)), None)
 
     def related_to(self, text: str) -> list[Fact]:
         """Facts in similar words, the most similar first. Other words for the same thing are not recognised."""
@@ -124,7 +124,8 @@ def _sentence(name: str, value: Any) -> str:
     return text if name.startswith(_MEMO_PREFIX) else f"{name}：{text}"
 
 
-def _exact(text: str) -> str:
+def comparable(text: str) -> str:
+    """The same for texts that only differ in punctuation, spaces, width or case."""
     return _without_subject(unicodedata.normalize("NFKC", text).casefold().translate(_PUNCTUATION).rstrip("."))
 
 

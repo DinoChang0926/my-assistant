@@ -229,4 +229,4 @@ class TestStore:
             store.add(f"{number}-" + "x" * 150, CHAT)
         shown = await LongTermMemory(tmp_path).describe("other")
         assert len(shown) < 1700 and "29-x" in shown and "：0-x" not in shown
-        assert "較早的沒有列出" in shown.splitlines()[0]
+        assert "共 30 筆" in shown.splitlines()[0] and "沒有列出" in shown.splitlines()[0]
