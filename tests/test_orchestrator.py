@@ -138,7 +138,7 @@ async def test_a_password_in_a_failed_turn_is_not_stored(tmp_path):
 async def test_a_memo_is_saved_even_when_the_model_is_down(tmp_path):
     response = await send(build(tmp_path, ScriptedChatModel(ChatModelError("down"))), "新增備忘錄：買牛奶")
     assert "買牛奶" in response.content
-    assert "買牛奶" in (tmp_path / "local_memory.json").read_text("utf-8")
+    assert "買牛奶" in (tmp_path / "memories.json").read_text("utf-8")
 
 
 async def test_a_turn_that_takes_too_long_is_stopped(tmp_path):

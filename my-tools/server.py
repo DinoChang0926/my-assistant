@@ -21,7 +21,6 @@ for p in [str(BASE_DIR), str(ROOT_DIR)]:
 # 匯入所有已改寫的原子工具函式
 from atomic.static_tool_web_search import web_search
 from atomic.static_tool_url_fetcher import url_fetcher
-from atomic.static_tool_local_memory import local_memory
 from atomic.static_tool_google_auth import google_auth
 from atomic.static_tool_google_calendar import google_calendar
 from atomic.static_tool_schedule_reminder import schedule_reminder
@@ -30,7 +29,6 @@ from atomic.static_tool_log_reader import log_reader
 REGISTERED_TOOLS = [
     "web_search",
     "url_fetcher",
-    "local_memory",
     "google_auth",
     "google_calendar",
     "schedule_reminder",
@@ -39,7 +37,7 @@ REGISTERED_TOOLS = [
 
 # 註冊工具
 for fn in [
-    web_search, url_fetcher, local_memory,
+    web_search, url_fetcher,
     google_auth, google_calendar, schedule_reminder,
     log_reader
 ]:

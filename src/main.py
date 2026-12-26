@@ -24,6 +24,8 @@ from src.llm.claude_cli import ClaudeCli
 from src.llm.fallback import FallbackChatModel
 from src.llm.openai_compatible import OpenAICompatibleChatModel
 from src.memory.conversations import ConversationStore
+from src.memory.facts import FactStore
+from src.memory.keeper import MemoryKeeper
 from src.memory.long_term import LongTermMemory
 from src.perception import rest_api
 from src.perception.gateway import UnifiedGateway
@@ -33,6 +35,7 @@ from src.tools.conversation_source import ConversationToolSource
 from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
+from src.tools.memory_source import MemoryToolSource
 from src.tools.registry import ToolRegistry
 from src.tools.self_made_source import SelfMadeToolSource
 from src.tools.toolbox import Toolbox
@@ -77,8 +80,10 @@ async def lifespan(app: FastAPI):
     registry = ToolRegistry()
     await registry.refresh()
     conversations = ConversationStore(storage_path / "conversations")
+    keeper = MemoryKeeper(FactStore(storage_path), Questions(storage_path / "memory_questions.json"), credentials.mask)
     sources = [
-        registry, ConversationToolSource(conversations, credentials.mask), CredentialToolSource(credentials), McpToolSource(f"{MCP_BASE_URL}/sse"),
+        registry, ConversationToolSource(conversations, credentials.mask), MemoryToolSource(keeper), CredentialToolSource(credentials),
+        McpToolSource(f"{MCP_BASE_URL}/sse"),
     ]
     workshop = tool_store = publisher = None
     if settings.self_made_tools_enabled:
@@ -113,7 +118,7 @@ async def lifespan(app: FastAPI):
     try:
         await mcp_server.start()
         if settings.TELEGRAM_BOT_TOKEN:
-            telegram_bot, scheduler = await _start_telegram(gateway, workshop)
+            telegram_bot, scheduler = await _start_telegram(gateway, workshop, keeper)
         # If Telegram is down now, the user is told after the next start
         if workshop and (telegram_bot or not settings.TELEGRAM_BOT_TOKEN):
             await workshop.report_interrupted(telegram_bot.notifier if telegram_bot else lambda session_id: None)
@@ -201,10 +206,10 @@ def _claude_credentials(storage_path: Path) -> dict[str, str]:
     return credentials
 
 
-async def _start_telegram(gateway: UnifiedGateway, workshop: Optional[Workshop]):
+async def _start_telegram(gateway: UnifiedGateway, workshop: Optional[Workshop], keeper: MemoryKeeper):
     """A bad token or a network problem must not take the REST API down with it."""
     try:
-        bot = TelegramBot(gateway, workshop)
+        bot = TelegramBot(gateway, workshop, keeper)
         await bot.start_bot()
         scheduler = SchedulerService(bot)
         await scheduler.start()

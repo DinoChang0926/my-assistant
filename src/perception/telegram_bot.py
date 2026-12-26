@@ -16,6 +16,7 @@ from src.core.events import AgentEvent, InputSource
 from src.core.replies import CHOSEN
 from src.core.interfaces import StatusCallback
 from src.evolution.workshop import Workshop
+from src.memory.keeper import ANSWER_KIND, MemoryKeeper
 from src.perception.gateway import UnifiedGateway
 from src.utils.json_store import locked, replace_file
 
@@ -42,9 +43,10 @@ class TelegramBot:
     Connects Telegram updates to the UnifiedGateway.
     """
     
-    def __init__(self, gateway: UnifiedGateway, workshop: Optional[Workshop] = None):
+    def __init__(self, gateway: UnifiedGateway, workshop: Optional[Workshop] = None, keeper: Optional[MemoryKeeper] = None):
         self.gateway = gateway
         self.workshop = workshop
+        self.keeper = keeper
         self.app: Optional[Application] = None
         self.bot_token = settings.TELEGRAM_BOT_TOKEN
         self.allowed_users = settings.telegram_allowed_users
@@ -65,6 +67,9 @@ class TelegramBot:
         self.app.add_handler(TypeHandler(Update, self.refuse_strangers), group=-1)
         self.app.add_handler(CommandHandler('start', self.handle_start))
         self.app.add_handler(CommandHandler('new', self.handle_new))
+        if self.keeper is not None:
+            self.app.add_handler(CommandHandler('memory', self.handle_memory))
+            self.app.add_handler(CommandHandler('forget', self.handle_forget))
         self.app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_message))
         self.app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
         self.app.add_handler(CallbackQueryHandler(self.handle_callback_query))
@@ -118,7 +123,7 @@ class TelegramBot:
         logger.info(f"Command /start received from {update.effective_user.id}")
         await update.message.reply_text(
             "您好！我是您的 AI 助理。您可以直接與我對話，我可以搜尋網頁、管理行事曆與提醒，並記住重要的事。"
-            "想從空白的對話重新開始時，輸入 /new。"
+            "想從空白的對話重新開始時，輸入 /new；想看我記住了什麼時，輸入 /memory。"
         )
 
     async def handle_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -135,6 +140,36 @@ class TelegramBot:
             if started else "⏳ 上一則訊息仍在處理中，對話還沒有清空。請等它回覆後再輸入 /new。"
         ))
 
+    async def handle_memory(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """List the long-term memory. No model is involved."""
+        async def show(notify: StatusCallback) -> None:
+            for message in await self.keeper.overview():
+                await notify(message)
+
+        await self._use_memory(context, update.effective_chat.id, show)
+
+    async def handle_forget(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat_id = update.effective_chat.id
+        number = context.args[0] if len(context.args or ()) == 1 else ""
+
+        async def forget(notify: StatusCallback) -> None:
+            if number.isdecimal():
+                await self.keeper.forget(int(number), f"telegram_{chat_id}", notify)
+            else:
+                await notify("請在 /forget 後面加上一個編號，例如 /forget 3。編號可以用 /memory 查看。")
+
+        await self._use_memory(context, chat_id, forget)
+
+    async def _use_memory(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, action: Callable[[StatusCallback], Awaitable[None]]):
+        async def notify(message: str) -> None:
+            await self._send_message_or_buttons(context, chat_id, message)
+
+        try:
+            await action(notify)
+        except (OSError, ValueError) as error:
+            logger.error("Error using the memory: %s", type(error).__name__)
+            await notify(f"⚠️ 記憶目前無法使用（{type(error).__name__}）。")
+
     async def handle_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle Inline Keyboard button clicks."""
         query = update.callback_query
@@ -146,6 +181,14 @@ class TelegramBot:
         chat_id = update.effective_chat.id
         if (query.data or "").startswith(f"{_ANSWER_PREFIX}:"):
             await self._answer_workshop(query, context, chat_id)
+            return
+        if (query.data or "").startswith(f"{ANSWER_KIND}:") and self.keeper is not None:
+            _, code, option = query.data.split(":")
+
+            async def answer(notify: StatusCallback) -> None:
+                await notify(await self.keeper.answer(code, int(option), f"telegram_{chat_id}"))
+
+            await self._use_memory(context, chat_id, answer)
             return
         choice = _pressed_label(query)
         session_id = f"telegram_{chat_id}"
@@ -225,7 +268,7 @@ class TelegramBot:
         if msg_strip.startswith('{') and '"__type": "inline_keyboard"' in msg_strip:
             payload = json.loads(msg_strip)
             # Labels can exceed Telegram's 64 byte limit for callback data, so each button carries its number
-            prefix = f"{_ANSWER_PREFIX}:{payload['code']}:" if "code" in payload else ""
+            prefix = f"{payload.get('kind', _ANSWER_PREFIX)}:{payload['code']}:" if "code" in payload else ""
             keyboard = [
                 [InlineKeyboardButton(text=label, callback_data=f"{prefix}{number}")]
                 for number, label in enumerate(payload["options"])
