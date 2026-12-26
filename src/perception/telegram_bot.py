@@ -130,13 +130,15 @@ class TelegramBot:
         chat_id = update.effective_chat.id
         logger.info("Command /new received from %s", chat_id)
         try:
-            started = await self.gateway.start_over(f"telegram_{chat_id}")
+            started = await self.gateway.start_over(
+                f"telegram_{chat_id}", lambda message: self._send_message_or_buttons(context, chat_id, message))
         except OSError as error:
             logger.error("Could not start a new conversation: %s", type(error).__name__)
             await context.bot.send_message(chat_id=chat_id, text=f"⚠️ 沒有清空對話（{type(error).__name__}），請再試一次。")
             return
         await context.bot.send_message(chat_id=chat_id, text=(
             "已經重新開始，我不會再看到之前的對話。你要我記住的事、憑證和自製工具都還在。"
+            "剛才的對話裡如果有值得長期記住的事，稍後會問你。"
             if started else "⏳ 上一則訊息仍在處理中，對話還沒有清空。請等它回覆後再輸入 /new。"
         ))
 

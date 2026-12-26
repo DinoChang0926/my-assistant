@@ -27,6 +27,7 @@ from src.memory.conversations import ConversationStore
 from src.memory.facts import FactStore
 from src.memory.keeper import MemoryKeeper
 from src.memory.long_term import LongTermMemory
+from src.memory.review import ConversationReview
 from src.perception import rest_api
 from src.perception.gateway import UnifiedGateway
 from src.perception.scheduler import SchedulerService
@@ -99,15 +100,19 @@ async def lifespan(app: FastAPI):
         # Last, so a self-made tool can never take the place of another one
         sources.append(SelfMadeToolSource(tool_store, sandbox, workshop, credentials.readable))
     toolbox = Toolbox(sources, credentials.mask)
+    memory = LongTermMemory(storage_path, credentials.mask)
+    # About one token for each Chinese character, so half of the context is left for the rest
+    review = ConversationReview(model, memory, keeper, characters=settings.LLM_CONTEXT_TOKENS // 2)
 
     orchestrator = TaskOrchestrator(
         loop=AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
         toolbox=toolbox,
         conversations=conversations,
-        memory=LongTermMemory(storage_path, credentials.mask),
+        memory=memory,
         max_turns=settings.SESSION_MAX_TURNS,
         turn_timeout_seconds=settings.TURN_TIMEOUT_SECONDS,
         mask=credentials.mask,
+        review=review,
     )
     gateway = UnifiedGateway(IntentClassifier(), orchestrator)
     rest_api.set_dependencies(gateway, registry, toolbox, conversations, recent_logs, workshop, tool_store)
@@ -133,6 +138,7 @@ async def lifespan(app: FastAPI):
             # First, so it can still tell the user that it was interrupted
             ("workshop", workshop and workshop.stop),
             ("publisher", publisher and publisher.stop),
+            ("review", review.stop),
             ("scheduler", scheduler and scheduler.stop),
             ("telegram", telegram_bot and telegram_bot.stop),
             ("mcp", mcp_server.stop),
