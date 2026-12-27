@@ -1,6 +1,7 @@
 """What strangers, web sites and web pages must not be able to do."""
 import asyncio
 import gzip
+import inspect
 import ipaddress
 import json
 import pickle
@@ -9,9 +10,13 @@ import socket
 import time
 from datetime import datetime
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
+import google_auth_httplib2
+import httplib2
 import httpx
 import pytest
+import requests
 from telegram import Chat, Message, Update, User
 from telegram.error import Forbidden
 from telegram.ext import ApplicationHandlerStop, TypeHandler
@@ -347,3 +352,52 @@ class TestCredentialTools:
         assert "redirect_uri=http%3A%2F%2Flocalhost" in link and "code_challenge" not in link
         assert calendar._extract_code("http://localhost/?state=1&code=4%2Fabc&scope=x") == "4/abc"
         assert calendar._extract_code("4/abc") == "4/abc"
+        assert parse_qs(urlsplit(link).query)["scope"] == ["https://www.googleapis.com/auth/calendar.events.owned"]
+
+    @pytest.mark.parametrize("granted, accepted", [("calendar.events.owned", True), ("calendar", False)])
+    async def test_other_rights_than_the_requested_are_not_stored(self, tmp_path, monkeypatch, granted, accepted):
+        from atomic import static_tool_google_calendar as calendar
+
+        def answer(session, request, **_):
+            response = requests.Response()
+            response.status_code, response.request = 200, request
+            response._content = json.dumps({
+                "access_token": "a", "refresh_token": "r", "token_type": "Bearer", "expires_in": 3600,
+                "scope": f"https://www.googleapis.com/auth/{granted}",
+            }).encode()
+            return response
+
+        monkeypatch.setattr(requests.Session, "send", answer)
+        monkeypatch.setenv("STORAGE_PATH", str(tmp_path))
+        secret = {"client_id": "c", "client_secret": "s", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                  "token_uri": "https://oauth2.googleapis.com/token"}
+        (tmp_path / "google_credentials.json").write_text(json.dumps({"installed": secret}), encoding="utf-8")
+        result = await calendar.google_calendar("complete_auth", auth_code="4/abc")
+        assert result["status"] == ("success" if accepted else "error")
+        assert (tmp_path / calendar.TOKEN_NAME).exists() == accepted
+
+    async def test_events_only_go_to_the_primary_calendar(self, tmp_path, monkeypatch):
+        """In a calendar of someone else that person could read them."""
+        from atomic import google_credentials, static_tool_google_calendar as calendar
+        from google.oauth2.credentials import Credentials
+
+        requested = []
+
+        def answer(http, uri, method="GET", body=None, **_):
+            requested.append((method, urlsplit(uri).path, json.loads(body)["summary"]))
+            return httplib2.Response({"status": "200"}), b'{"id": "1"}'
+
+        monkeypatch.setattr(google_auth_httplib2.AuthorizedHttp, "request", answer)
+        monkeypatch.setenv("STORAGE_PATH", str(tmp_path))
+        google_credentials.save(calendar.TOKEN_NAME, Credentials(
+            "access", refresh_token="r", client_id="c", client_secret="s", expiry=datetime(2100, 1, 1)
+        ))
+        # None of them can choose the calendar
+        assert set(inspect.signature(calendar.google_calendar).parameters) == {
+            "action", "auth_code", "summary", "description", "start_time", "end_time"
+        }
+        result = await calendar.google_calendar(
+            "create_event", summary="牙醫", start_time="2026-12-28T09:00:00", end_time="2026-12-28T10:00:00"
+        )
+        assert result["status"] == "success"
+        assert requested == [("POST", "/calendar/v3/calendars/primary/events", "牙醫")]
