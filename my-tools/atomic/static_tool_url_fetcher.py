@@ -12,6 +12,8 @@ from pydantic import Field
 USER_AGENT = "my-assistant/0.2 (personal assistant)"
 MAX_REDIRECTS = 5
 MAX_BYTES = 2_000_000
+MAX_CHARACTERS = 30_000
+LEFT_OUT = "…（網頁太長，後面省略）"
 TIMEOUT_SECONDS = 30
 # IPv6 ranges whose last 32 bits are an IPv4 address: the compatible and translated forms and NAT64
 _IPV4_IN_IPV6 = tuple(map(ipaddress.ip_network, ("::/96", "::ffff:0:0:0/96", "64:ff9b::/96")))
@@ -19,7 +21,6 @@ _IPV4_IN_IPV6 = tuple(map(ipaddress.ip_network, ("::/96", "::ffff:0:0:0/96", "64
 
 async def url_fetcher(
     url: Annotated[str, Field(description="完整網址，包含 https://")],
-    extract_text: Annotated[bool, Field(description="true 只取文字，false 取原始 HTML")] = True,
 ) -> dict:
     """抓取指定 URL 的網頁內容，回傳標題與純文字。只能讀取網際網路上的公開網址。"""
     try:
@@ -28,17 +29,14 @@ async def url_fetcher(
     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as error:
         raise RuntimeError(f"無法讀取網頁：{type(error).__name__}: {error}") from error
     html = UnicodeDammit(content, [charset] if charset else []).unicode_markup or ""
-    if not extract_text:
-        return {"status": "success", "data": {"content": html[:2000], "url": url}}
-
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(strip=True) if soup.title else "No Title"
-    for hidden in soup(["script", "style"]):
-        hidden.decompose()
+    for unwanted in soup(["script", "style", "nav", "footer"]):
+        unwanted.decompose()
     text = soup.get_text(separator=" ", strip=True)
     return {
         "status": "success",
-        "data": {"title": title, "content": text[:5000] + ("..." if len(text) > 5000 else ""), "url": url},
+        "data": {"title": title, "content": text[:MAX_CHARACTERS] + (LEFT_OUT if len(text) > MAX_CHARACTERS else ""), "url": url},
     }
 
 
