@@ -6,6 +6,7 @@ closed conversation can still be searched.
 import asyncio
 import json
 import logging
+import re
 from typing import Optional
 
 from src.core.interfaces import ChatModel, InvalidToolArguments, StatusCallback, ToolCall, ToolSpec
@@ -23,6 +24,7 @@ _ASSISTANT_CHARACTERS = 100
 _USER_CHARACTERS = 500
 # Compared without the subject, so two characters can be a whole statement
 _SHORTEST_QUOTE = 2
+_SENTENCE_END = re.compile(r"(?<=[。！？!?；;\n])|(?<=\.)(?=\s)")
 _TEMPERATURE = 0.0
 _INTRODUCTION = "剛才的對話裡，有些事可能值得長期記住："
 _SUGGEST = "suggest_fact"
@@ -85,7 +87,7 @@ class ConversationReview:
     async def _review(self, turns: list[list[dict]], session_id: str, notify: StatusCallback) -> None:
         # The model writes the text of the buttons, so pressing one is not in the user's own words
         said = [
-            comparable(message["content"]) for turn in turns for message in turn
+            message["content"] for turn in turns for message in turn
             if message["role"] == "user" and not message["content"].startswith(CHOSEN)
         ]
         asked = _already_asked(turns)
@@ -109,14 +111,25 @@ class ConversationReview:
         for suggestion in filter(None, map(_suggestion, reply.tool_calls[:_MOST_SUGGESTIONS])):
             text, quote = suggestion["text"], comparable(suggestion["quote"])
             # Only what the user said themselves counts, not an answer or a page the assistant has read
-            if comparable(text) in done or len(quote) < _SHORTEST_QUOTE or not any(quote in message for message in said):
+            sentence = _sentence_with(quote, said) if len(quote) >= _SHORTEST_QUOTE else None
+            if comparable(text) in done or sentence is None:
                 logger.info("[Review] A suggestion was dropped")
                 continue
             done.add(comparable(text))
             try:
-                await self._keeper.propose(text, suggestion["replaces"], session_id, notify_after_introduction, said=suggestion["quote"])
+                await self._keeper.propose(text, suggestion["replaces"], session_id, notify_after_introduction, said=sentence)
             except (InvalidToolArguments, RuntimeError) as error:
                 logger.info("[Review] A suggestion was refused: %s", type(error).__name__)
+
+
+def _sentence_with(quote: str, said: list[str]) -> Optional[str]:
+    """The whole sentence, because a part of it can mean the opposite. The latest one, if it was said repeatedly."""
+    for message in reversed(said):
+        for part in (*reversed(_SENTENCE_END.split(message)), message):
+            if quote in comparable(part):
+                # A long one would be cut off, maybe before the quoted words. An earlier one may be outdated.
+                return part.strip() if len(part.strip()) <= TEXT_LIMIT else None
+    return None
 
 
 def _suggestion(call: ToolCall) -> Optional[dict]:
