@@ -8,7 +8,10 @@ from pydantic import Field
 from atomic import google_credentials
 
 TOKEN_NAME = "google_calendar_token.json"
-SCOPES = ["https://www.googleapis.com/auth/calendar"]
+SCOPES = ["https://www.googleapis.com/auth/calendar.events.owned"]
+# The model cannot choose another one: it can be fooled by what it reads, and other people can read their own calendars.
+# The role "owner" does not tell them apart, because according to Google several users of a calendar can have it
+CALENDAR_ID = "primary"
 # Nothing listens there. The user copies the address of the page that fails to open; it contains the code.
 REDIRECT_URI = "http://localhost"
 
@@ -28,8 +31,7 @@ def _extract_code(answer: str) -> str:
 async def google_calendar(
     action: Annotated[str, Field(description="要執行的操作，見上方清單")],
     auth_code: Annotated[str, Field(description="授權後瀏覽器網址列的完整網址，complete_auth 必填")] = "",
-    calendar_id: Annotated[str, Field(description="行事曆 id，主要行事曆是 primary")] = "",
-    summary: Annotated[str, Field(description="行事曆或事件的標題")] = "",
+    summary: Annotated[str, Field(description="事件的標題")] = "",
     description: Annotated[str, Field(description="事件說明")] = "",
     start_time: Annotated[str, Field(description="開始時間，例如 2026-02-23T09:00:00")] = "",
     end_time: Annotated[str, Field(description="結束時間，格式同 start_time")] = "",
@@ -38,9 +40,8 @@ async def google_calendar(
     管理 Google Calendar 的工具。支援操作(action)：
     - 'get_auth_url': 取得授權連結 (若尚未驗證)。
     - 'complete_auth': 接受 'auth_code' 完成授權。
-    - 'list_calendars': 列出所有行事曆。
-    - 'create_calendar': 建立新行事曆 (需要 'summary')。
-    - 'create_event': 在指定行事曆新增事件 (需要 'calendar_id', 'summary', 'start_time', 'end_time')。
+    - 'create_event': 在使用者的主要行事曆新增事件 (需要 'summary', 'start_time', 'end_time')。
+    只能寫入主要行事曆。使用者想寫到其他行事曆或別人分享的行事曆時，說明做不到，不要改寫到主要行事曆。
     """
     if action == "get_auth_url":
         if not google_credentials.client_secret_path().exists():
@@ -65,7 +66,7 @@ async def google_calendar(
             google_credentials.save(TOKEN_NAME, flow.credentials)
             return {
                 "status": "success",
-                "message": "Google Calendar 授權成功！現在你可以要求我建立事件或查看行事曆了。",
+                "message": "Google Calendar 授權成功！現在你可以要求我新增事件了。",
             }
         except Exception as e:
             return {"status": "error", "message": f"授權碼兌換失敗: {str(e)}"}
@@ -82,33 +83,7 @@ async def google_calendar(
     service = build("calendar", "v3", credentials=creds)
 
     try:
-        if action == "list_calendars":
-            calendar_list = service.calendarList().list().execute()
-            calendars = []
-            for entry in calendar_list.get("items", []):
-                calendars.append({
-                    "id": entry.get("id"),
-                    "summary": entry.get("summary"),
-                    "primary": entry.get("primary", False),
-                })
-            return {"status": "success", "calendars": calendars}
-
-        elif action == "create_calendar":
-            if not summary:
-                return {
-                    "status": "error",
-                    "message": "建立行事曆需要 'summary' 參數。",
-                }
-            calendar_body = {"summary": summary, "timeZone": "Asia/Taipei"}
-            created_calendar = service.calendars().insert(body=calendar_body).execute()
-            return {
-                "status": "success",
-                "id": created_calendar.get("id"),
-                "summary": summary,
-            }
-
-        elif action == "create_event":
-            target_calendar_id = calendar_id or "primary"
+        if action == "create_event":
             if not summary or not start_time or not end_time:
                 return {
                     "status": "error",
@@ -125,14 +100,14 @@ async def google_calendar(
             }
             event = (
                 service.events()
-                .insert(calendarId=target_calendar_id, body=event_body)
+                .insert(calendarId=CALENDAR_ID, body=event_body)
                 .execute()
             )
             return {
                 "status": "success",
                 "event_id": event.get("id"),
                 "htmlLink": event.get("htmlLink"),
-                "message": f"已成功在 {target_calendar_id} 建立事件：{summary}",
+                "message": f"已在主要行事曆建立事件：{summary}",
             }
 
         else:
