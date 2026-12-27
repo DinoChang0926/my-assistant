@@ -61,7 +61,7 @@ class Closing:
 async def test_a_fact_is_suggested_with_the_words_of_the_user_and_not_stored(tmp_path):
     closing = Closing(tmp_path, ScriptedChatModel(suggests(PEANUTS)))
     [question] = await closing.close(SAID)
-    assert "「對花生過敏」" in question and "你說過：「我對花生過敏」" in question
+    assert "「對花生過敏」" in question and "你說過：「我對花生過敏，推薦點心」" in question
     assert "值得" in closing.sent[0] and closing.facts.all() == []
 
 
@@ -96,6 +96,24 @@ async def test_the_text_of_a_button_is_not_what_the_user_said(tmp_path):
 async def test_a_short_statement_is_enough(tmp_path):
     closing = Closing(tmp_path, ScriptedChatModel(suggests({"text": "吃素", "quote": "我吃素"})))
     assert len(await closing.close([{"role": "user", "content": "我吃素，推薦晚餐"}, SAID[1]])) == 1
+
+
+@pytest.mark.parametrize("message, quote, shown", [
+    ("推薦晚餐。我不吃素！謝謝", "吃素", "我不吃素！"),
+    ("我搬家了。現在住台中", "我搬家了。現在住台中", "我搬家了。現在住台中"),
+    ("我吃素。\n我現在不吃素了", "吃素", "我現在不吃素了"),
+    ("Hi. " * 60 + "I am allergic to nuts. Thanks", "allergic to nuts", "I am allergic to nuts."),
+])
+async def test_the_whole_sentence_is_shown(tmp_path, message, quote, shown):
+    closing = Closing(tmp_path, ScriptedChatModel(suggests({"text": "某件事", "quote": quote})))
+    [question] = await closing.close([{"role": "user", "content": message}, SAID[1]])
+    assert f"你說過：「{shown}」" in question
+
+
+async def test_words_that_cannot_be_shown_in_their_sentence_are_dropped(tmp_path):
+    closing = Closing(tmp_path, ScriptedChatModel(suggests(PEANUTS)))
+    await closing.close(SAID, [{"role": "user", "content": "x" * 200 + "以前我對花生過敏"}, SAID[1]])
+    assert closing.sent == []
 
 
 async def test_a_long_message_does_not_push_out_what_was_said_before(tmp_path):

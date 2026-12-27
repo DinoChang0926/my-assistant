@@ -5,6 +5,7 @@ So the program asks, whatever the model says, and no model ever sees the code of
 """
 import asyncio
 import json
+import unicodedata
 from typing import Callable, Optional
 
 from src.core.interfaces import InvalidToolArguments, StatusCallback
@@ -21,6 +22,8 @@ _NO, _KEEP_BOTH = "不用", "兩件都留"
 _EXPIRED = "這個問題已經失效，沒有改變任何記憶。可以用 /memory 查看目前記住的事。"
 _ASKED = "已經用按鈕問使用者，他按了才會生效。告訴他請按按鈕決定，不要說已經完成，之後也不要為同一件事再問。"
 _MESSAGE_LIMIT = 3500
+# Both are part of ordinary emoji
+_JOINER, _EMOJI_STYLE = "\u200d", "\ufe0f"
 
 
 class MemoryKeeper:
@@ -38,6 +41,9 @@ class MemoryKeeper:
         text = " ".join(text.split())
         if not text or len(text) > TEXT_LIMIT:
             raise InvalidToolArguments(f"text 必須有內容，最多 {TEXT_LIMIT} 字")
+        if any(map(_is_invisible, text)):
+            # The user would confirm something else than what is stored
+            raise InvalidToolArguments("text 不能含有看不見的字元")
         if self._mask(text) != text:
             raise RuntimeError("內容含有已存的憑證，不能記進長期記憶")
         known = await asyncio.to_thread(self._facts.same_as, text)
@@ -145,6 +151,14 @@ class MemoryKeeper:
         # telegram_bot.py recognises this form and turns it into buttons
         await notify(json.dumps(
             {"__type": "inline_keyboard", "text": text, "options": options, "code": code, "kind": ANSWER_KIND}, ensure_ascii=False))
+
+
+def _is_invisible(character: str) -> bool:
+    if character in (_JOINER, _EMOJI_STYLE):
+        return False
+    # From U+E0000 on there are only tags, variation selectors and private characters
+    return (unicodedata.category(character) in ("Cc", "Cf", "Co", "Cs")
+            or "\ufe00" <= character <= "\ufe0e" or ord(character) >= 0xE0000)
 
 
 def _updates(related: list[Fact]) -> list[str]:

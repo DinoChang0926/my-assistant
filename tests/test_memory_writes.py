@@ -118,6 +118,18 @@ class TestConfirmation:
             await chat.use("remember", **arguments)
         assert chat.sent == []
 
+    @pytest.mark.parametrize("hidden", ["\U000e0061", "\U000e0101", "\u200b", "\u202e", "\ufe01", "\ue000", "\x07"])
+    async def test_what_the_user_cannot_see_is_refused(self, chat, hidden):
+        with pytest.raises(InvalidToolArguments, match="看不見"):
+            await chat.use("remember", text=f"喜歡牛肉麵{hidden}")
+        assert chat.sent == []
+
+    async def test_emoji_are_not_hidden(self, chat):
+        text = "喜歡 \U0001f468\u200d\U0001f469\u200d\U0001f467 和 \u2764\ufe0f"
+        await chat.use("remember", text=text)
+        await chat.press("記住")
+        assert chat.texts() == [text]
+
 
 class TestKnownFacts:
     async def test_the_same_fact_is_not_asked_again(self, chat):
