@@ -39,6 +39,7 @@ from src.tools.conversation_source import ConversationToolSource  # noqa: E402
 from src.tools.mcp_process import McpServerProcess  # noqa: E402
 from src.tools.mcp_source import McpToolSource  # noqa: E402
 from src.tools.memory_source import MemoryToolSource  # noqa: E402
+from src.tools.page_source import PageToolSource  # noqa: E402
 from src.tools.toolbox import Toolbox  # noqa: E402
 
 _MCP_URL = main.MCP_BASE_URL
@@ -131,9 +132,10 @@ async def _send(number: int, known: str, message: str, model) -> tuple[str, list
 
     keeper = MemoryKeeper(facts, Questions(storage / "questions.json"))
     conversations = ConversationStore(storage / "conversations")
+    page = PageToolSource(_InventedPage(), model, settings.LLM_CONTEXT_TOKENS - settings.LLM_MAX_REPLY_TOKENS)
     orchestrator = TaskOrchestrator(
         AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
-        Toolbox([ConversationToolSource(conversations), MemoryToolSource(keeper), _InventedPage(), McpToolSource(f"{_MCP_URL}/sse")]),
+        Toolbox([ConversationToolSource(conversations), MemoryToolSource(keeper), page, McpToolSource(f"{_MCP_URL}/sse")]),
         conversations, LongTermMemory(storage), settings.SESSION_MAX_TURNS, settings.TURN_TIMEOUT_SECONDS,
     )
     event = AgentEvent(event_id=str(number), source=InputSource.API, session_id=f"memory-{number}", content=message)

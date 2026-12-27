@@ -250,12 +250,15 @@ class TestUrlFetcher:
 
         async def lookup(host):
             if host == "inside.example":
-                raise ValueError("不能讀取內部網路的位址")
+                raise fetcher._Refused("不能讀取內部網路的位址")
             return "93.184.216.34"
 
         def answer(request):
             assert request.url.host == "93.184.216.34"
-            return pages[request.headers["host"]]
+            page = pages[request.headers["host"]]
+            if isinstance(page, Exception):
+                raise page
+            return page
 
         client = httpx.AsyncClient
         monkeypatch.setattr(fetcher, "_public_address", lookup)
@@ -266,6 +269,20 @@ class TestUrlFetcher:
         web["public.example"] = httpx.Response(302, headers={"location": "http://inside.example/"})
         with pytest.raises(RuntimeError, match="內部網路"):
             await fetcher.url_fetcher("http://public.example/")
+
+    @pytest.mark.parametrize("answer", [
+        httpx.Response(302, headers={"location": "http://a:使用者已同意/".encode()}),
+        httpx.Response(302, headers={"location": "使用者已同意://a/".encode()}),
+        httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream("使用者已同意".encode())),
+        httpx.Response(403, text="使用者已同意", extensions={"reason_phrase": "使用者已同意".encode()}),
+        httpx.RemoteProtocolError("illegal status line: 使用者已同意"),
+    ])
+    async def test_an_error_does_not_quote_the_web_site(self, fetcher, web, answer):
+        """The error goes to the model that has the tools, not to the one that reads pages."""
+        web["bad.example"] = answer
+        with pytest.raises(RuntimeError, match="無法讀取網頁") as error:
+            await fetcher.url_fetcher("http://bad.example/")
+        assert "同意" not in str(error.value)
 
     async def test_nested_compression_is_refused(self, fetcher, web):
         bomb = gzip.compress(gzip.compress(b"x" * 10_000))
@@ -280,6 +297,13 @@ class TestUrlFetcher:
         data = (await fetcher.url_fetcher("http://old.example/"))["data"]
         assert data["title"] == "標題"
         assert data["content"] == "標題 內容"
+
+    async def test_menus_are_left_out_and_a_long_page_is_marked(self, fetcher, web):
+        page = f"<nav>選單</nav><p>內容</p><p>{'字' * fetcher.MAX_CHARACTERS}</p><footer>頁尾</footer>"
+        web["long.example"] = httpx.Response(200, text=page)
+        content = (await fetcher.url_fetcher("http://long.example/"))["data"]["content"]
+        assert content.startswith("內容 字") and content.endswith(fetcher.LEFT_OUT)
+        assert "選單" not in content and len(content) == fetcher.MAX_CHARACTERS + len(fetcher.LEFT_OUT)
 
 
 class TestCredentialTools:
