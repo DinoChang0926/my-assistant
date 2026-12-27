@@ -37,6 +37,7 @@ from src.tools.credential_source import CredentialToolSource
 from src.tools.mcp_process import McpServerProcess
 from src.tools.mcp_source import McpToolSource
 from src.tools.memory_source import MemoryToolSource
+from src.tools.page_source import PageToolSource
 from src.tools.registry import ToolRegistry
 from src.tools.self_made_source import SelfMadeToolSource
 from src.tools.toolbox import Toolbox
@@ -84,7 +85,10 @@ async def lifespan(app: FastAPI):
     keeper = MemoryKeeper(FactStore(storage_path), Questions(storage_path / "memory_questions.json"), credentials.mask)
     sources = [
         registry, ConversationToolSource(conversations, credentials.mask), MemoryToolSource(keeper), CredentialToolSource(credentials),
-        McpToolSource(f"{MCP_BASE_URL}/sse"),
+        PageToolSource(
+            McpToolSource(f"{MCP_BASE_URL}/sse"), model,
+            settings.LLM_CONTEXT_TOKENS - settings.LLM_MAX_REPLY_TOKENS, credentials.mask,
+        ),
     ]
     workshop = tool_store = publisher = None
     if settings.self_made_tools_enabled:

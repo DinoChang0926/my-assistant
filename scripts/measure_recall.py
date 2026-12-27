@@ -33,6 +33,7 @@ from src.memory.long_term import LongTermMemory  # noqa: E402
 from src.tools.conversation_source import ConversationToolSource  # noqa: E402
 from src.tools.mcp_process import McpServerProcess  # noqa: E402
 from src.tools.mcp_source import McpToolSource  # noqa: E402
+from src.tools.page_source import PageToolSource  # noqa: E402
 from src.tools.toolbox import Toolbox  # noqa: E402
 
 _MCP_URL = main.MCP_BASE_URL
@@ -108,9 +109,10 @@ async def _ask(number: int, question: str, model) -> tuple[str, list[str]]:
     storage = Path(_STORAGE) / f"question-{number}"
     _write_conversations(storage / "conversations")
     conversations = ConversationStore(storage / "conversations")
+    room = settings.LLM_CONTEXT_TOKENS - settings.LLM_MAX_REPLY_TOKENS
     orchestrator = TaskOrchestrator(
         AgentLoop(model, settings.LLM_CONTEXT_TOKENS, settings.LLM_MAX_REPLY_TOKENS),
-        Toolbox([ConversationToolSource(conversations), McpToolSource(f"{_MCP_URL}/sse")]),
+        Toolbox([ConversationToolSource(conversations), PageToolSource(McpToolSource(f"{_MCP_URL}/sse"), model, room)]),
         conversations, LongTermMemory(storage), settings.SESSION_MAX_TURNS, settings.TURN_TIMEOUT_SECONDS,
     )
     event = AgentEvent(event_id=str(number), source=InputSource.API, session_id=f"recall-{number}", content=question)

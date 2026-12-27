@@ -281,6 +281,13 @@ class TestUrlFetcher:
         assert data["title"] == "標題"
         assert data["content"] == "標題 內容"
 
+    async def test_menus_are_left_out_and_a_long_page_is_marked(self, fetcher, web):
+        page = f"<nav>選單</nav><p>內容</p><p>{'字' * fetcher.MAX_CHARACTERS}</p><footer>頁尾</footer>"
+        web["long.example"] = httpx.Response(200, text=page)
+        content = (await fetcher.url_fetcher("http://long.example/"))["data"]["content"]
+        assert content.startswith("內容 字") and content.endswith(fetcher.LEFT_OUT)
+        assert "選單" not in content and len(content) == fetcher.MAX_CHARACTERS + len(fetcher.LEFT_OUT)
+
 
 class TestCredentialTools:
     async def test_a_google_authorisation_survives_a_round_trip(self, tmp_path, monkeypatch):

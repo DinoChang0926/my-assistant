@@ -22,6 +22,16 @@ def estimate_tokens(text: str) -> int:
     return (len(text) - ascii_count) + math.ceil(ascii_count * 0.4)
 
 
+def cut_to_tokens(text: str, tokens: int) -> str:
+    """The beginning of the text, as much as fits by the same estimate."""
+    spent = 0.0
+    for position, character in enumerate(text):
+        spent += 0.4 if character.isascii() else 1
+        if spent > tokens:
+            return text[:position]
+    return text
+
+
 def _message_tokens(message: dict) -> int:
     calls = message.get("tool_calls")
     call_tokens = estimate_tokens(json.dumps(calls, ensure_ascii=False)) if calls else 0
